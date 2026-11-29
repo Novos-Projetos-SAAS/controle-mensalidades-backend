@@ -11,6 +11,7 @@ import type { SnapshotMensalidadeWhatsapp, TipoLembreteWhatsapp } from './whatsa
 import { abrirBaileysRotina, escopoDemonstracao, type EscopoBaileys } from './whatsapp.baileys.demo.js';
 import { janelaWhatsappAberta } from './whatsapp.janela.js';
 import { checkoutSimuladoPermitido, LINK_CHECKOUT_SIMULADO, identificarMensagemSimulada } from './whatsapp.baileys.simulacao.js';
+import { normalizarTelefoneBaileys } from './whatsapp.baileys.telefone.js';
 
 type Tarefa = { id: string; cliente_id: string; mensalidade_id: string; lembrete_tipo: TipoLembreteWhatsapp; tentativas: number };
 const provedor = 'BAILEYS';
@@ -35,7 +36,7 @@ function clienteElegivel(e: EscopoBaileys, numero?: string, clienteTeste?: strin
         .whereNotNull('c.aceite_whatsapp_em').whereNotNull('c.origem_aceite_whatsapp')
         .whereRaw("length(trim(c.origem_aceite_whatsapp)) > 0")
         .where((q) => q.whereNull('c.opt_out_whatsapp_em').orWhereRaw('c.aceite_whatsapp_em > c.opt_out_whatsapp_em'));
-    if (numero) query.where('c.telefone', numero);
+    if (numero) query.whereIn('c.telefone', [numero, numero.slice(1), numero.slice(3)]);
     if (clienteTeste) query.where('c.id', clienteTeste);
     return query;
 }
@@ -154,7 +155,8 @@ async function executarEscopo(config: ConfiguracaoRotina, agora: Date, simulacao
             const cliente = await clienteElegivel(e, numero, clienteTeste).where('c.id', t.cliente_id)
                 .first('c.nome', 'c.telefone', 'o.nome as empresa');
             if (!cliente) { await cancelar(e, t, 'CONSENTIMENTO_OU_DESTINO_INVALIDO', fila); continue; }
-            if (!/^\+55[1-9]\d{9,10}$/.test(String(cliente.telefone))) {
+            const destinatario = normalizarTelefoneBaileys(cliente.telefone);
+            if (!destinatario || (numero && destinatario !== numero)) {
                 await cancelar(e, t, 'TELEFONE_INVALIDO', fila); continue;
             }
             const atual = await snapshot(e, t.mensalidade_id, simulacao);
@@ -183,13 +185,13 @@ async function executarEscopo(config: ConfiguracaoRotina, agora: Date, simulacao
                     .update({ status: 'RESULTADO_INCERTO', tentativas: db.raw('tentativas + 1'), ultima_tentativa_em: trx.fn.now(), resultado_incerto_em: trx.fn.now(), codigo_resultado: 'ENVIO_INICIADO' });
                 if (!n) return null;
                 const [mensagem] = await trx('mensagens').insert({ ...e, tarefa_mensagem_id: t.id, cliente_id: t.cliente_id,
-                    mensalidade_id: t.mensalidade_id, canal: 'WHATSAPP', destinatario: cliente.telefone, tipo: (simulacao ? 'WHATSAPP_TESTE_COBRANCA_' : 'WHATSAPP_COBRANCA_') + t.lembrete_tipo,
+                    mensalidade_id: t.mensalidade_id, canal: 'WHATSAPP', destinatario, tipo: (simulacao ? 'WHATSAPP_TESTE_COBRANCA_' : 'WHATSAPP_COBRANCA_') + t.lembrete_tipo,
                     status: 'RESULTADO_INCERTO', provedor, modo_processamento: fila, tentativa: t.tentativas + 1, erro_codigo: 'ENVIO_INICIADO' }).returning('id');
                 return mensagem?.id as string | undefined;
             });
             if (!mensagemId) continue;
             try {
-                const clienteFinal = await clienteElegivel(e, String(cliente.telefone), clienteTeste)
+                const clienteFinal = await clienteElegivel(e, destinatario, clienteTeste)
                     .where('c.id', t.cliente_id).first('c.id');
                 const saldoFinal = await snapshot(e, t.mensalidade_id, simulacao);
                 if (!clienteFinal || !saldoFinal || saldoFinal.clienteId !== t.cliente_id ||
@@ -204,7 +206,7 @@ async function executarEscopo(config: ConfiguracaoRotina, agora: Date, simulacao
                     continue;
                 }
                 if (simulacao && !checkoutSimuladoPermitido(process.env, e)) throw new Error('SIMULACAO_BLOQUEADA');
-                const externo = await sessao.enviar(String(cliente.telefone), texto);
+                const externo = await sessao.enviar(destinatario, texto);
                 await db.transaction(async (trx) => {
                     await trx('mensagens').where(e).where({ id: mensagemId, status: 'RESULTADO_INCERTO' })
                         .update({ status: 'ENVIADA', identificador_externo: externo, enviado_em: trx.fn.now(), erro_codigo: null });
