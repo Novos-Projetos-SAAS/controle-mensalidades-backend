@@ -83,7 +83,7 @@ export function validatePaymentCheck(
 }
 
 export class InfinitepayProvider implements PagamentoProvider {
-    constructor(private readonly fetcher: typeof fetch = globalThis.fetch) {}
+    constructor(private readonly fetcher: typeof fetch = globalThis.fetch) { }
 
     private async request(
         path: 'links' | 'payment_check',
@@ -98,7 +98,18 @@ export class InfinitepayProvider implements PagamentoProvider {
                 headers: { 'Content-Type': 'application/json', 'X-Api-Key': apiKey },
                 body: JSON.stringify(payload),
             });
-            if (!response.ok) throw new Error('provider');
+            // if (!response.ok) throw new Error('provider');
+
+            if (!response.ok) {
+                console.error('[INFINITEPAY] Erro na API:', {
+                    endpoint: path,
+                    status: response.status,
+                    statusText: response.statusText,
+                });
+
+                throw new Error('provider');
+            }
+
             return await response.json();
         } catch {
             throw new AppError(

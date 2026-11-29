@@ -16,8 +16,22 @@ export const PROPOSTAS_TEMPLATES_WHATSAPP: readonly PropostaTemplateWhatsapp[] =
         chave: 'cobranca_vespera',
         tipo: 'D-1',
         nome: 'Cobrança véspera',
-        conteudo:
-            'Olá, {{cliente}}! Sua mensalidade de {{empresa}}, no valor de {{valor}}, vence amanhã, {{vencimento}}. Saldo pendente: {{saldo}}. Para pagar: {{link_pagamento}}.',
+        // conteudo:
+        //     'Olá, {{cliente}}! Sua mensalidade de {{empresa}}, no valor de {{valor}}, vence amanhã, {{vencimento}}. Saldo pendente: {{saldo}}. Para pagar: {{link_pagamento}}.',
+        conteudo: `Olá, {{cliente}}! 😊
+
+Passando para lembrar que sua mensalidade de *{{empresa}}* vence amanhã.
+
+📋 *Dados da mensalidade*
+
+💰 Valor: {{valor}}
+📅 Vencimento: {{vencimento}}
+💵 Saldo pendente: {{saldo}}
+
+🔗 *Link para pagamento:*
+{{link_pagamento}}
+
+Agradecemos pela preferência!`,
         variaveis: ['cliente', 'empresa', 'valor', 'saldo', 'vencimento', 'link_pagamento'],
         idioma: 'pt_BR',
         statusMeta: 'NAO_SUBMETIDO',
@@ -27,8 +41,24 @@ export const PROPOSTAS_TEMPLATES_WHATSAPP: readonly PropostaTemplateWhatsapp[] =
         chave: 'cobranca_vencimento',
         tipo: 'D0',
         nome: 'Cobrança vencimento',
-        conteudo:
-            'Olá, {{cliente}}! Sua mensalidade de {{empresa}}, no valor de {{valor}}, vence hoje, {{vencimento}}. Saldo pendente: {{saldo}}. Link para pagamento: {{link_pagamento}}.',
+        // conteudo:
+        //     'Olá, {{cliente}}! Sua mensalidade de {{empresa}}, no valor de {{valor}}, vence hoje, {{vencimento}}. Saldo pendente: {{saldo}}. Link para pagamento: {{link_pagamento}}.',
+        conteudo: `Olá, {{cliente}}! 😊
+
+Lembramos que sua mensalidade de *{{empresa}}* vence hoje.
+
+📋 *Dados da mensalidade*
+
+💰 Valor: {{valor}}
+📅 Vencimento: {{vencimento}}
+💵 Saldo pendente: {{saldo}}
+
+🔗 *Link para pagamento:*
+{{link_pagamento}}
+
+Caso já tenha realizado o pagamento, desconsidere esta mensagem.
+
+Agradecemos pela preferência!`,
         variaveis: ['cliente', 'empresa', 'valor', 'saldo', 'vencimento', 'link_pagamento'],
         idioma: 'pt_BR',
         statusMeta: 'NAO_SUBMETIDO',
@@ -38,8 +68,24 @@ export const PROPOSTAS_TEMPLATES_WHATSAPP: readonly PropostaTemplateWhatsapp[] =
         chave: 'cobranca_atraso_3d',
         tipo: 'D+3',
         nome: 'Cobrança após 3 dias',
-        conteudo:
-            'Olá, {{cliente}}! Sua mensalidade de {{empresa}}, no valor de {{valor}}, vencida em {{vencimento}}, ainda apresenta saldo de {{saldo}}. Para regularizar: {{link_pagamento}}.',
+        // conteudo:
+        //     'Olá, {{cliente}}! Sua mensalidade de {{empresa}}, no valor de {{valor}}, vencida em {{vencimento}}, ainda apresenta saldo de {{saldo}}. Para regularizar: {{link_pagamento}}.',
+        conteudo: `Olá, {{cliente}}! 😊
+
+Identificamos que sua mensalidade de *{{empresa}}* ainda está pendente.
+
+📋 *Dados da mensalidade*
+
+💰 Valor: {{valor}}
+📅 Vencimento: {{vencimento}}
+💵 Saldo pendente: {{saldo}}
+
+🔗 *Link para regularização:*
+{{link_pagamento}}
+
+Caso já tenha realizado o pagamento, desconsidere esta mensagem.
+
+Estamos à disposição!`,
         variaveis: ['cliente', 'empresa', 'valor', 'vencimento', 'saldo', 'link_pagamento'],
         idioma: 'pt_BR',
         statusMeta: 'NAO_SUBMETIDO',
