@@ -8,6 +8,7 @@ import db from '../../database/connection.js';
 import AppError from '../../shared/errors/AppError.js';
 import { janelaWhatsappAberta } from './whatsapp.janela.js';
 import { abrirEstadoBaileys, chaveBaileys, cifrarEstadoBaileys } from './whatsapp.baileys.crypto.js';
+import { sessaoPareada } from './whatsapp.baileys.pareamento.js';
 
 const tabela = 'whatsapp_baileys_sessoes';
 const tempoSessao = 3 * 60_000;
@@ -116,25 +117,29 @@ export async function iniciarBaileys(e: EscopoBaileys, modo: 'DEMO' | 'ROTINA' =
     s.timer = setTimeout(() => encerrarSeguro(s), tempoSessao);
     s.timer.unref();
     try {
-        const row = await consulta(e).where('lease_id', lease).first('estado_cifrado');
+        const row = await consulta(e).where('lease_id', lease).first('estado_cifrado', 'pareada');
         if (!row) throw new Error('LEASE_PERDIDO');
         const estado: Estado = row.estado_cifrado
             ? JSON.parse(abrirEstadoBaileys(row.estado_cifrado, id(e), chave), BufferJSON.reviver) as Estado
             : { creds: initAuthCreds(), keys: {} };
+        // O QR Code pode autenticar sem mudar creds.registered na Baileys.
+        // Somente uma abertura autenticada confirma o pareamento persistente.
+        let pareamentoConfirmado = Boolean(row.estado_cifrado && row.pareada);
         function salvar() {
             if (s.encerrando) return Promise.reject(new Error('SESSAO_ENCERRADA'));
             const cifra = cifrarEstadoBaileys(JSON.stringify(estado, BufferJSON.replacer), id(e), chave);
+            const pareada = sessaoPareada(pareamentoConfirmado, estado.creds.me);
+            const numero = pareada ? estado.creds.me?.id?.split(':')[0]?.split('@')[0] ?? '' : '';
             s.gravacao = s.gravacao.then(async () => {
-                const numero = estado.creds.me?.id?.split(':')[0]?.split('@')[0] ?? '';
                 const n = await consulta(e).where('lease_id', lease).where('lease_ate', '>', db.fn.now())
-                    .update({ estado_cifrado: cifra, pareada: Boolean(estado.creds.registered),
+                    .update({ estado_cifrado: cifra, pareada,
                         numero_conectado: /^\d{10,15}$/.test(numero) ? '+' + numero : null });
                 if (!n) throw new Error('LEASE_PERDIDO');
             });
             void s.gravacao.catch(() => encerrarSeguro(s));
             return s.gravacao;
         }
-        if (modo === 'ROTINA' && (!row.estado_cifrado || !estado.creds.registered)) throw new Error('SESSAO_NAO_PAREADA');
+        if (modo === 'ROTINA' && !sessaoPareada(pareamentoConfirmado, estado.creds.me)) throw new Error('SESSAO_NAO_PAREADA');
         const auth: AuthenticationState = {
             creds: estado.creds,
             keys: {
@@ -167,13 +172,20 @@ export async function iniciarBaileys(e: EscopoBaileys, modo: 'DEMO' | 'ROTINA' =
             if (s.encerrando) return;
             const socket = makeWASocket({ auth, logger: pino({ level: 'silent' }), syncFullHistory: false, markOnlineOnConnect: false });
             s.socket = socket;
-            socket.ev.on('creds.update', () => {
-                if (s.socket === socket && !s.encerrando) void salvar().catch(() => {});
+            socket.ev.on('creds.update', (atualizacao) => {
+                if (s.socket !== socket || s.encerrando) return;
+                Object.assign(estado.creds, atualizacao);
+                void salvar().catch(() => {});
             });
             socket.ev.on('connection.update', (u) => {
                 if (s.socket !== socket || s.encerrando) return;
                 if (u.qr) {
-                    if (modo === 'ROTINA') { encerrarSeguro(s); return; }
+                    pareamentoConfirmado = false;
+                    if (modo === 'ROTINA') {
+                        void salvar().then(() => encerrarSeguro(s)).catch(() => encerrarSeguro(s));
+                        return;
+                    }
+                    void salvar().catch(() => {});
                     s.status = 'QR_CODE';
                     const qr = u.qr;
                     const versao = ++s.qrVersao;
@@ -183,6 +195,8 @@ export async function iniciarBaileys(e: EscopoBaileys, modo: 'DEMO' | 'ROTINA' =
                     }).catch(() => encerrarSeguro(s));
                 }
                 if (u.connection === 'open') {
+                    if (!sessaoPareada(true, estado.creds.me)) { encerrarSeguro(s); return; }
+                    pareamentoConfirmado = true;
                     s.qr = null;
                     s.status = 'CONECTANDO';
                     void salvar().then(() => {
