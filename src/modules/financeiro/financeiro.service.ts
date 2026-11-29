@@ -413,6 +413,14 @@ export async function registrarRecebimentoTransacional(
             status: quitada ? 'PAGO' : 'PENDENTE',
             recebido_em: quitada ? dados.pago_em : null,
         });
+    if (quitada) {
+        await transaction('tarefas_mensagem')
+            .where({ organizacao_id: contexto.organizacaoId, area_negocio_id: contexto.areaNegocioId,
+                mensalidade_id: mensalidade.id, status: 'PENDENTE' })
+            .whereNull('deletado_em')
+            .update({ status: 'CANCELADA', cancelado_em: transaction.fn.now(),
+                motivo_cancelamento: 'MENSALIDADE_QUITADA', codigo_resultado: 'MENSALIDADE_QUITADA' });
+    }
 
     await transaction('historico_mensalidades').insert({
         mensalidade_id: mensalidade.id,

@@ -27,6 +27,29 @@ test('recebimento externo mantém compatibilidade InfinitePay e distingue a orig
             tipo: 'PIX',
             status: 'AGUARDANDO_PAGAMENTO',
         });
+        const [tarefa] = await db('tarefas_mensagem').insert({
+            organizacao_id: f.organizacao,
+            area_negocio_id: f.area,
+            cliente_id: f.cliente,
+            mensalidade_id: mensalidadeId,
+            tipo: 'WHATSAPP_COBRANCA_D0',
+            lembrete_tipo: 'D0',
+            ciclo_financeiro: '2024-01',
+            provedor_execucao: 'BAILEYS',
+            status: 'PENDENTE',
+            executar_em: new Date('2024-01-31T12:00:00Z'),
+        }).returning('id');
+        const [tarefaMeta] = await db('tarefas_mensagem').insert({
+            organizacao_id: f.organizacao,
+            area_negocio_id: f.area,
+            cliente_id: f.cliente,
+            mensalidade_id: mensalidadeId,
+            tipo: 'WHATSAPP_COBRANCA_D0',
+            lembrete_tipo: 'D0',
+            ciclo_financeiro: '2024-01',
+            status: 'PENDENTE',
+            executar_em: new Date('2024-01-31T12:00:00Z'),
+        }).returning('id');
         const externo = {
             cobrancaId,
             transactionNsu: `txn-${randomUUID()}`,
@@ -51,6 +74,8 @@ test('recebimento externo mantém compatibilidade InfinitePay e distingue a orig
         assert.equal(primeiro.repetido, false);
         assert.equal(repetido.repetido, true);
         assert.equal(repetido.pagamento.id, primeiro.pagamento.id);
+        assert.equal((await db('tarefas_mensagem').where('id', tarefa.id).first('status'))?.status, 'CANCELADA');
+        assert.equal((await db('tarefas_mensagem').where('id', tarefaMeta.id).first('status'))?.status, 'CANCELADA');
         await assert.rejects(
             db.transaction((transaction) =>
                 financeiro.registrarRecebimentoTransacional(

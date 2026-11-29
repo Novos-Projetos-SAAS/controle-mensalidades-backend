@@ -9,6 +9,9 @@ test('estado autenticado não pode ser transferido entre áreas', () => {
     assert.equal(abrirEstadoBaileys(cifra, 'org:area', chave), '{"segredo":"teste"}');
     assert.throws(() => abrirEstadoBaileys(cifra, 'org:outra', chave));
     assert.throws(() => abrirEstadoBaileys(cifra, 'org:area', randomBytes(32)));
+    const partes = cifra.split('.');
+    partes[2] = partes[2]!.replace(/^./, partes[2]![0] === 'a' ? 'b' : 'a');
+    assert.throws(() => abrirEstadoBaileys(partes.join('.'), 'org:area', chave));
     assert.notEqual(cifra, cifrarEstadoBaileys('{"segredo":"teste"}', 'org:area', chave));
     assert.equal(chaveBaileys(chave.toString('base64')).length, 32);
     assert.throws(() => chaveBaileys('invalida'));

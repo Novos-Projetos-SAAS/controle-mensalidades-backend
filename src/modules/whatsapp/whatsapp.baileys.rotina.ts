@@ -1,4 +1,5 @@
 import db from '../../database/connection.js';
+import AppError from '../../shared/errors/AppError.js';
 import { env } from '../../configuration/env.js';
 import { resolverOrigensCors } from '../../configuration/cors.js';
 import { converterValorCentavos, formatarCentavos } from '../financeiro/financeiro.validator.js';
@@ -7,7 +8,7 @@ import { dataSaoPaulo, resolverOrigemPlataforma } from '../pagamentos/pagamento.
 import { agendarHorarioLocal, agendarLembretesMensalidade } from './whatsapp.scheduler.js';
 import { obterPropostaTemplate, renderizarTemplateCobranca } from './whatsapp.templates.js';
 import type { SnapshotMensalidadeWhatsapp, TipoLembreteWhatsapp } from './whatsapp.contracts.js';
-import { abrirBaileysRotina, type EscopoBaileys } from './whatsapp.baileys.demo.js';
+import { abrirBaileysRotina, escopoDemonstracao, type EscopoBaileys } from './whatsapp.baileys.demo.js';
 import { janelaWhatsappAberta } from './whatsapp.janela.js';
 
 type Tarefa = { id: string; cliente_id: string; mensalidade_id: string; lembrete_tipo: TipoLembreteWhatsapp; tentativas: number };
@@ -19,20 +20,22 @@ function maisDias(dia: string, dias: number) {
     d.setUTCDate(d.getUTCDate() + dias);
     return iso(d);
 }
-function clienteElegivel(e: EscopoBaileys, numero: string) {
-    return db('clientes as c')
+function clienteElegivel(e: EscopoBaileys, numero?: string) {
+    const query = db('clientes as c')
         .join('clientes_areas as ca', 'ca.cliente_id', 'c.id')
         .join('areas_negocio as an', 'an.id', 'ca.area_negocio_id')
         .join('organizacoes as o', 'o.id', 'c.organizacao_id')
         .where({
             'c.organizacao_id': e.organizacao_id, 'ca.area_negocio_id': e.area_negocio_id,
-            'an.organizacao_id': e.organizacao_id, 'c.telefone': numero,
+            'an.organizacao_id': e.organizacao_id,
             'c.ativo': true, 'c.aceite_whatsapp': true, 'ca.ativo': true, 'an.ativo': true, 'o.ativo': true,
         })
         .whereNull('c.deletado_em').whereNull('ca.deletado_em').whereNull('an.deletado_em')
         .whereNotNull('c.aceite_whatsapp_em').whereNotNull('c.origem_aceite_whatsapp')
         .whereRaw("length(trim(c.origem_aceite_whatsapp)) > 0")
         .where((q) => q.whereNull('c.opt_out_whatsapp_em').orWhereRaw('c.aceite_whatsapp_em > c.opt_out_whatsapp_em'));
+    if (numero) query.where('c.telefone', numero);
+    return query;
 }
 async function snapshot(e: EscopoBaileys, mensalidadeId: string): Promise<SnapshotMensalidadeWhatsapp | null> {
     const contexto = { organizacaoId: e.organizacao_id, areaNegocioId: e.area_negocio_id, usuarioId: null };
@@ -60,7 +63,7 @@ async function snapshot(e: EscopoBaileys, mensalidadeId: string): Promise<Snapsh
         const view = charge.provedor === 'ABACATEPAY'
             ? await abacatePayService.consultarCobranca(contexto, mensalidadeId)
             : charge.provedor === 'INFINITEPAY' ? await pagamentosService.consultarCobranca(contexto, mensalidadeId) : null;
-        if (view?.id === charge.id && view.status === 'AGUARDANDO_PAGAMENTO' && view.checkout_url &&
+        if (view && view.id === charge.id && view.status === 'AGUARDANDO_PAGAMENTO' && view.checkout_url &&
             view.url_plataforma && /^\/pagamento\/[A-Za-z0-9_-]{43}$/.test(view.url_plataforma) &&
             converterValorCentavos(String(view.valor)) === saldo) {
             const origem = resolverOrigemPlataforma(process.env.WHATSAPP_BAILEYS_CHECKOUT_ORIGIN, resolverOrigensCors(env.CORS_ALLOWED_ORIGINS, env.NODE_ENV), env.NODE_ENV);
@@ -78,31 +81,35 @@ async function snapshot(e: EscopoBaileys, mensalidadeId: string): Promise<Snapsh
 async function cancelar(e: EscopoBaileys, t: Tarefa, motivo: string) {
     await tarefas(e).where({ id: t.id, status: 'PENDENTE' }).update({ status: 'CANCELADA', cancelado_em: db.fn.now(), motivo_cancelamento: motivo, codigo_resultado: motivo });
 }
-export async function executarRotinaBaileys() {
-    if (process.env.WHATSAPP_BAILEYS_DEMO_ENABLED !== 'true' || process.env.WHATSAPP_BAILEYS_AUTOMATIC_ENABLED !== 'true' || env.NODE_ENV === 'test') {
-        return { status: 'DESABILITADA', enviadas: 0 };
+type ConfiguracaoRotina = EscopoBaileys & { limite_diario: number; lembrete_d1: boolean;
+    lembrete_d0: boolean; lembrete_d3: boolean; cursor_mensalidade_id: string | null };
+
+async function executarEscopo(config: ConfiguracaoRotina, agora: Date) {
+    const org = config.organizacao_id;
+    const area = config.area_negocio_id;
+    const e: EscopoBaileys = { organizacao_id: org, area_negocio_id: area };
+    const numero = escopoDemonstracao(e) ? '+' + (process.env.WHATSAPP_BAILEYS_DEMO_TEST_NUMBER ?? '') : undefined;
+    if ((numero && !/^\+55[1-9]\d{9,10}$/.test(numero)) || !process.env.WHATSAPP_BAILEYS_CHECKOUT_ORIGIN) {
+        return { status: 'CONFIGURACAO_INCOMPLETA', enviadas: 0, incertas: 0 };
     }
-    const agora = new Date();
-    if (!janelaWhatsappAberta(agora)) return { status: 'FORA_DA_JANELA', enviadas: 0 };
-    const org = process.env.WHATSAPP_BAILEYS_DEMO_ORG_ID;
-    const area = process.env.WHATSAPP_BAILEYS_DEMO_AREA_ID;
-    const numero = '+' + (process.env.WHATSAPP_BAILEYS_DEMO_TEST_NUMBER ?? '');
-    if (!org || !area || !/^\+55[1-9]\d{9,10}$/.test(numero) || !process.env.WHATSAPP_BAILEYS_CHECKOUT_ORIGIN) {
-        return { status: 'CONFIGURACAO_INCOMPLETA', enviadas: 0 };
-    }
-    const e = { organizacao_id: org, area_negocio_id: area };
     const dia = dataSaoPaulo(agora);
     const inicio = agendarHorarioLocal(dia, '00:00');
+    const usadas = await db('mensagens').where(e).where({ provedor, canal: 'WHATSAPP' })
+        .where('criado_em', '>=', inicio)
+        .whereIn('status', ['RESULTADO_INCERTO', 'ENVIADA', 'ENTREGUE', 'LIDA'])
+        .count({ total: '*' }).first();
+    const restante = Math.min(5, Math.max(0, config.limite_diario - Number(usadas?.total ?? 0)));
+    if (!restante) return { status: 'LIMITE_DIARIO', enviadas: 0, incertas: 0 };
     await tarefas(e).where('status', 'PENDENTE').where('executar_em', '<', inicio)
         .update({ status: 'CANCELADA', cancelado_em: db.fn.now(), motivo_cancelamento: 'LEMBRETE_EXPIRADO' });
-    const clientes = await clienteElegivel(e, numero).select('c.id').limit(100);
-    const ids = clientes.map((c) => c.id);
-    if (!ids.length) return { status: 'SEM_DESTINATARIO_ELEGIVEL', enviadas: 0 };
-    const candidatas = await db('mensalidades as m').join('contas_receber as cr', 'cr.id', 'm.conta_receber_id')
+    const queryCandidatas = db('mensalidades as m').join('contas_receber as cr', 'cr.id', 'm.conta_receber_id')
         .where({ 'm.organizacao_id': org, 'm.area_negocio_id': area, 'cr.organizacao_id': org, 'cr.area_negocio_id': area, 'cr.status': 'PENDENTE' })
         .whereNull('m.deletado_em').whereNull('cr.deletado_em').whereNull('cr.cancelado_em')
-        .whereIn('cr.cliente_id', ids).whereBetween('m.vencimento_em', [maisDias(dia, -3), maisDias(dia, 1)])
+        .whereExists(clienteElegivel(e, numero).whereRaw('c.id = cr.cliente_id').select(db.raw('1')))
+        .whereBetween('m.vencimento_em', [maisDias(dia, -3), maisDias(dia, 1)])
         .select('m.id').orderBy('m.id').limit(100);
+    if (config.cursor_mensalidade_id) queryCandidatas.where('m.id', '>', config.cursor_mensalidade_id);
+    const candidatas = await queryCandidatas;
     for (const mensalidade of candidatas) {
         const atual = await snapshot(e, mensalidade.id);
         if (!atual) continue;
@@ -114,20 +121,34 @@ export async function executarRotinaBaileys() {
             },
         }, inicio);
     }
-    const pendentes = await tarefas(e).where('status', 'PENDENTE').whereBetween('executar_em', [inicio, agora])
-        .orderBy('executar_em').orderBy('id').limit(5).select('id', 'cliente_id', 'mensalidade_id', 'lembrete_tipo', 'tentativas') as Tarefa[];
-    if (!pendentes.length) return { status: 'SEM_PENDENCIAS', enviadas: 0 };
+    if (candidatas.length || config.cursor_mensalidade_id) {
+        await db('whatsapp_baileys_sessoes').where(e)
+            .update({ cursor_mensalidade_id: candidatas.at(-1)?.id ?? null });
+    }
+    const habilitados = [config.lembrete_d1 && 'D-1', config.lembrete_d0 && 'D0', config.lembrete_d3 && 'D+3'].filter(Boolean);
+    if (!habilitados.length) return { status: 'SEM_LEMBRETES_ATIVOS', enviadas: 0, incertas: 0 };
+    const pendentes = await tarefas(e).where('status', 'PENDENTE').whereIn('lembrete_tipo', habilitados)
+        .whereBetween('executar_em', [inicio, agora])
+        .orderBy('executar_em').orderBy('id').limit(restante)
+        .select('id', 'cliente_id', 'mensalidade_id', 'lembrete_tipo', 'tentativas') as Tarefa[];
+    if (!pendentes.length) return { status: 'SEM_PENDENCIAS', enviadas: 0, incertas: 0 };
     const sessao = await abrirBaileysRotina(e);
     let enviadas = 0;
     let incertas = 0;
     try {
         for (const t of pendentes) {
             if (!janelaWhatsappAberta(new Date())) break;
-            const cliente = await clienteElegivel(e, numero).where('c.id', t.cliente_id).first('c.nome', 'an.nome as empresa');
+            const cliente = await clienteElegivel(e, numero).where('c.id', t.cliente_id)
+                .first('c.nome', 'c.telefone', 'o.nome as empresa');
             if (!cliente) { await cancelar(e, t, 'CONSENTIMENTO_OU_DESTINO_INVALIDO'); continue; }
+            if (!/^\+55[1-9]\d{9,10}$/.test(String(cliente.telefone))) {
+                await cancelar(e, t, 'TELEFONE_INVALIDO'); continue;
+            }
             const atual = await snapshot(e, t.mensalidade_id);
             if (!atual || atual.clienteId !== t.cliente_id || ['QUITADO', 'CANCELADO'].includes(atual.situacao)) {
-                await cancelar(e, t, 'MENSALIDADE_INELEGIVEL'); continue;
+                await tarefas(e).where({ mensalidade_id: t.mensalidade_id, status: 'PENDENTE' })
+                    .update({ status: 'CANCELADA', cancelado_em: db.fn.now(), motivo_cancelamento: 'MENSALIDADE_INELEGIVEL' });
+                continue;
             }
             const dias = { 'D-1': -1, 'D0': 0, 'D+3': 3 }[t.lembrete_tipo];
             if (dias === undefined || maisDias(atual.vencimentoEm, dias) !== dia) {
@@ -136,9 +157,11 @@ export async function executarRotinaBaileys() {
             if (!atual.checkoutUrl || atual.reconciliacaoPendente || atual.checkoutValor !== atual.saldoAtual) continue;
             const modelo = obterPropostaTemplate(t.lembrete_tipo);
             if (!modelo) continue;
-            const valor = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Number(atual.saldoAtual));
+            const moeda = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' });
+            const valor = moeda.format(Number(atual.valorTotal));
+            const saldo = moeda.format(Number(atual.saldoAtual));
             const texto = renderizarTemplateCobranca(modelo.conteudo, { cliente: cliente.nome, empresa: cliente.empresa,
-                competencia: atual.competencia, valor, saldo: valor, vencimento: atual.vencimentoEm.split('-').reverse().join('/'), link_pagamento: atual.checkoutUrl });
+                competencia: atual.competencia, valor, saldo, vencimento: atual.vencimentoEm.split('-').reverse().join('/'), link_pagamento: atual.checkoutUrl });
             // Marca resultado incerto ANTES do envio. Uma queda do servidor nunca dispara
             // automaticamente uma segunda mensagem da mesma tarefa.
             const mensagemId = await db.transaction(async (trx) => {
@@ -146,13 +169,27 @@ export async function executarRotinaBaileys() {
                     .update({ status: 'RESULTADO_INCERTO', tentativas: db.raw('tentativas + 1'), ultima_tentativa_em: trx.fn.now(), resultado_incerto_em: trx.fn.now(), codigo_resultado: 'ENVIO_INICIADO' });
                 if (!n) return null;
                 const [mensagem] = await trx('mensagens').insert({ ...e, tarefa_mensagem_id: t.id, cliente_id: t.cliente_id,
-                    mensalidade_id: t.mensalidade_id, canal: 'WHATSAPP', destinatario: numero, tipo: 'WHATSAPP_COBRANCA_' + t.lembrete_tipo,
+                    mensalidade_id: t.mensalidade_id, canal: 'WHATSAPP', destinatario: cliente.telefone, tipo: 'WHATSAPP_COBRANCA_' + t.lembrete_tipo,
                     status: 'RESULTADO_INCERTO', provedor, modo_processamento: provedor, tentativa: t.tentativas + 1, erro_codigo: 'ENVIO_INICIADO' }).returning('id');
                 return mensagem?.id as string | undefined;
             });
             if (!mensagemId) continue;
             try {
-                const externo = await sessao.enviar(numero, texto);
+                const clienteFinal = await clienteElegivel(e, String(cliente.telefone))
+                    .where('c.id', t.cliente_id).first('c.id');
+                const saldoFinal = await snapshot(e, t.mensalidade_id);
+                if (!clienteFinal || !saldoFinal || saldoFinal.clienteId !== t.cliente_id ||
+                    !['ABERTO', 'PARCIAL'].includes(saldoFinal.situacao) ||
+                    saldoFinal.saldoAtual !== atual.saldoAtual || saldoFinal.checkoutUrl !== atual.checkoutUrl) {
+                    await db.transaction(async (trx) => {
+                        await trx('mensagens').where(e).where({ id: mensagemId, status: 'RESULTADO_INCERTO' })
+                            .update({ status: 'CANCELADA', erro_codigo: 'ESTADO_ALTERADO_ANTES_DO_ENVIO' });
+                        await trx('tarefas_mensagem').where(e).where({ id: t.id, status: 'RESULTADO_INCERTO' })
+                            .update({ status: 'CANCELADA', cancelado_em: trx.fn.now(), codigo_resultado: 'ESTADO_ALTERADO_ANTES_DO_ENVIO' });
+                    });
+                    continue;
+                }
+                const externo = await sessao.enviar(String(cliente.telefone), texto);
                 await db.transaction(async (trx) => {
                     await trx('mensagens').where(e).where({ id: mensagemId, status: 'RESULTADO_INCERTO' })
                         .update({ status: 'ENVIADA', identificador_externo: externo, enviado_em: trx.fn.now(), erro_codigo: null });
@@ -162,9 +199,48 @@ export async function executarRotinaBaileys() {
                 enviadas++;
             } catch {
                 incertas++;
+                await db('whatsapp_baileys_sessoes').where(e).update({
+                    pausada_em: db.fn.now(), pausa_motivo: 'RESULTADO_ENVIO_INCERTO', automatico_ativo: false,
+                });
                 break; // pausa diante de resultado incerto; sem tentativa automática
             }
         }
     } finally { await sessao.encerrar(); }
     return { status: 'CONCLUIDA', enviadas, incertas };
+}
+
+export async function executarRotinaBaileys() {
+    if (process.env.WHATSAPP_BAILEYS_AUTOMATIC_ENABLED !== 'true' || env.NODE_ENV === 'test') {
+        return { status: 'DESABILITADA', enviadas: 0, incertas: 0 };
+    }
+    const agora = new Date();
+    if (!janelaWhatsappAberta(agora)) return { status: 'FORA_DA_JANELA', enviadas: 0, incertas: 0 };
+    const escopos = await db('whatsapp_baileys_sessoes')
+        .where({ automatico_ativo: true, pareada: true }).whereNull('pausada_em')
+        .whereNotNull('estado_cifrado').orderBy('ultima_rotina_em', 'asc').limit(10)
+        .select<ConfiguracaoRotina[]>('organizacao_id', 'area_negocio_id', 'limite_diario',
+            'lembrete_d1', 'lembrete_d0', 'lembrete_d3', 'cursor_mensalidade_id');
+    let enviadas = 0;
+    let incertas = 0;
+    let processados = 0;
+    for (const config of escopos) {
+        if (!escopoDemonstracao(config) && (process.env.WHATSAPP_BAILEYS_MULTI_TENANT_ENABLED !== 'true' ||
+            process.env.WHATSAPP_BAILEYS_REAL_SEND_ENABLED !== 'true')) continue;
+        if (Date.now() - agora.getTime() > 75_000) break;
+        const e: EscopoBaileys = { organizacao_id: config.organizacao_id, area_negocio_id: config.area_negocio_id };
+        try {
+            const resultado = await executarEscopo(config, new Date());
+            enviadas += resultado.enviadas;
+            incertas += resultado.incertas;
+        } catch (error) {
+            if (!(error instanceof AppError && error.code === 'BAILEYS_SESSAO_OCUPADA')) {
+                await db('whatsapp_baileys_sessoes').where(e)
+                    .update({ pausada_em: db.fn.now(), pausa_motivo: 'FALHA_ROTINA', automatico_ativo: false });
+            }
+        } finally {
+            await db('whatsapp_baileys_sessoes').where(e).update({ ultima_rotina_em: db.fn.now() });
+            processados++;
+        }
+    }
+    return { status: 'CONCLUIDA', enviadas, incertas, processados };
 }

@@ -17,8 +17,8 @@ export const PROPOSTAS_TEMPLATES_WHATSAPP: readonly PropostaTemplateWhatsapp[] =
         tipo: 'D-1',
         nome: 'Cobrança véspera',
         conteudo:
-            'Olá, {{cliente}}! Sua mensalidade de {{empresa}}, no valor de {{valor}}, vence amanhã, {{vencimento}}. Para pagar: {{link_pagamento}}.',
-        variaveis: ['cliente', 'empresa', 'valor', 'vencimento', 'link_pagamento'],
+            'Olá, {{cliente}}! Sua mensalidade de {{empresa}}, no valor de {{valor}}, vence amanhã, {{vencimento}}. Saldo pendente: {{saldo}}. Para pagar: {{link_pagamento}}.',
+        variaveis: ['cliente', 'empresa', 'valor', 'saldo', 'vencimento', 'link_pagamento'],
         idioma: 'pt_BR',
         statusMeta: 'NAO_SUBMETIDO',
         aprovadoMeta: false,
@@ -28,8 +28,8 @@ export const PROPOSTAS_TEMPLATES_WHATSAPP: readonly PropostaTemplateWhatsapp[] =
         tipo: 'D0',
         nome: 'Cobrança vencimento',
         conteudo:
-            'Olá, {{cliente}}! Sua mensalidade de {{empresa}} vence hoje. Valor em aberto: {{valor}}. Link para pagamento: {{link_pagamento}}.',
-        variaveis: ['cliente', 'empresa', 'valor', 'link_pagamento'],
+            'Olá, {{cliente}}! Sua mensalidade de {{empresa}}, no valor de {{valor}}, vence hoje, {{vencimento}}. Saldo pendente: {{saldo}}. Link para pagamento: {{link_pagamento}}.',
+        variaveis: ['cliente', 'empresa', 'valor', 'saldo', 'vencimento', 'link_pagamento'],
         idioma: 'pt_BR',
         statusMeta: 'NAO_SUBMETIDO',
         aprovadoMeta: false,
@@ -39,8 +39,8 @@ export const PROPOSTAS_TEMPLATES_WHATSAPP: readonly PropostaTemplateWhatsapp[] =
         tipo: 'D+3',
         nome: 'Cobrança após 3 dias',
         conteudo:
-            'Olá, {{cliente}}! Sua mensalidade de {{empresa}}, vencida em {{vencimento}}, ainda apresenta saldo de {{saldo}}. Para regularizar: {{link_pagamento}}.',
-        variaveis: ['cliente', 'empresa', 'vencimento', 'saldo', 'link_pagamento'],
+            'Olá, {{cliente}}! Sua mensalidade de {{empresa}}, no valor de {{valor}}, vencida em {{vencimento}}, ainda apresenta saldo de {{saldo}}. Para regularizar: {{link_pagamento}}.',
+        variaveis: ['cliente', 'empresa', 'valor', 'vencimento', 'saldo', 'link_pagamento'],
         idioma: 'pt_BR',
         statusMeta: 'NAO_SUBMETIDO',
         aprovadoMeta: false,

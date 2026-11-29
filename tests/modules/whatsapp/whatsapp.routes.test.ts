@@ -35,6 +35,7 @@ function cabecalhos(usuarioId: string, organizacaoId = ids.organizacao) {
 }
 
 async function limpar() {
+    await connection('rotinas_http_execucoes').where('nome', 'WHATSAPP_BAILEYS').del();
     await connection('integracoes_whatsapp_onboarding')
         .whereIn('organizacao_id', [ids.organizacao, ids.outraOrganizacao])
         .del();
@@ -119,6 +120,40 @@ before(async () => {
 after(async () => {
     await limpar();
     await connection.destroy();
+});
+
+test('rotina Baileys exige token próprio e responde antes do processamento', async () => {
+    const anterior = process.env.WHATSAPP_BAILEYS_AUTOMATIC_ENABLED;
+    const tokenAnterior = process.env.WHATSAPP_BAILEYS_ROTINA_TOKEN;
+    const tokenFinanceiroAnterior = process.env.FINANCEIRO_ROTINA_TOKEN;
+    process.env.WHATSAPP_BAILEYS_AUTOMATIC_ENABLED = 'true';
+    process.env.WHATSAPP_BAILEYS_ROTINA_TOKEN = 'baileys-' + 'a'.repeat(32);
+    process.env.FINANCEIRO_ROTINA_TOKEN = 'financeiro-' + 'b'.repeat(32);
+    try {
+        const rota = '/api/v1/whatsapp/baileys/rotina';
+        assert.equal((await request(app).post(rota)).status, 401);
+        assert.equal((await request(app).post(rota).set('Authorization',
+            `Bearer ${process.env.FINANCEIRO_ROTINA_TOKEN}`)).status, 401);
+        const resposta = await request(app).post(rota).set('Authorization',
+            `Bearer ${process.env.WHATSAPP_BAILEYS_ROTINA_TOKEN}`);
+        assert.equal(resposta.status, 202);
+        assert.equal(resposta.body.data.status, 'ACEITA');
+        let execucao;
+        for (let tentativa = 0; tentativa < 20; tentativa++) {
+            execucao = await connection('rotinas_http_execucoes')
+                .where('nome', 'WHATSAPP_BAILEYS').first('lease_id', 'ultimo_status');
+            if (execucao?.lease_id === null) break;
+            await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        assert.equal(execucao?.ultimo_status, 'DESABILITADA');
+    } finally {
+        if (anterior === undefined) delete process.env.WHATSAPP_BAILEYS_AUTOMATIC_ENABLED;
+        else process.env.WHATSAPP_BAILEYS_AUTOMATIC_ENABLED = anterior;
+        if (tokenAnterior === undefined) delete process.env.WHATSAPP_BAILEYS_ROTINA_TOKEN;
+        else process.env.WHATSAPP_BAILEYS_ROTINA_TOKEN = tokenAnterior;
+        if (tokenFinanceiroAnterior === undefined) delete process.env.FINANCEIRO_ROTINA_TOKEN;
+        else process.env.FINANCEIRO_ROTINA_TOKEN = tokenFinanceiroAnterior;
+    }
 });
 
 test('admin registra metadados sem ativar Meta nem expor referências a segredos', async () => {

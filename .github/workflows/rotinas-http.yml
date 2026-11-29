@@ -1,0 +1,65 @@
+name: Rotinas HTTP (apos homologacao)
+
+on:
+  schedule:
+    - cron: '0 7 * * *'
+      timezone: America/Sao_Paulo
+    - cron: '0 9,12,15,18 * * *'
+      timezone: America/Sao_Paulo
+  workflow_dispatch:
+    inputs:
+      rotina:
+        description: Rotina para executar manualmente
+        required: true
+        type: choice
+        options:
+          - financeiro
+          - whatsapp
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rotinas-http-${{ github.event.schedule || inputs.rotina }}
+  cancel-in-progress: false
+
+jobs:
+  chamar-api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      BASE_URL: ${{ vars.ORBE_BACKEND_URL }}
+      FINANCEIRO_TOKEN: ${{ secrets.FINANCEIRO_ROTINA_TOKEN }}
+      WHATSAPP_TOKEN: ${{ secrets.WHATSAPP_BAILEYS_ROTINA_TOKEN }}
+      ROTINA: ${{ github.event_name == 'workflow_dispatch' && inputs.rotina || (github.event.schedule == '0 7 * * *' && 'financeiro' || 'whatsapp') }}
+    steps:
+      - name: Acordar backend e reservar rotina
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$BASE_URL" =~ ^https://[^/]+/?$ ]]; then
+            echo 'Configure ORBE_BACKEND_URL como origem HTTPS do backend.' >&2
+            exit 1
+          fi
+          case "$ROTINA" in
+            financeiro)
+              endpoint='/api/v1/rotinas/financeiro/gerar-mensalidades'
+              token="$FINANCEIRO_TOKEN"
+              ;;
+            whatsapp)
+              endpoint='/api/v1/whatsapp/baileys/rotina'
+              token="$WHATSAPP_TOKEN"
+              ;;
+            *) exit 1 ;;
+          esac
+          if [[ ${#token} -lt 32 ]]; then
+            echo 'Token da rotina ausente ou curto.' >&2
+            exit 1
+          fi
+          status=$(curl --silent --show-error --max-time 180 --connect-timeout 120 \
+            --output /dev/null --write-out '%{http_code}' --request POST \
+            --header "Authorization: Bearer $token" \
+            --header 'Content-Type: application/json' --data '{}' \
+            "${BASE_URL%/}${endpoint}")
+          echo "Rotina $ROTINA: HTTP $status"
+          [[ "$status" == 202 || "$status" == 409 ]]
