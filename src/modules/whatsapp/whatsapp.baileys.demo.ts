@@ -435,3 +435,115 @@ export async function abrirBaileysRotina(e: EscopoBaileys) {
         throw error;
     }
 }
+
+/** Homologação manual local: não altera a janela ou a fila da rotina automática. */
+export async function homologarCheckoutBaileys(e: EscopoBaileys, mensalidadeId: string, cobrancaId: string) {
+    const permitido = () => process.env.NODE_ENV === 'development' && !process.env.RENDER &&
+        process.env.WHATSAPP_BAILEYS_HOMOLOGACAO_REAL === 'true' &&
+        process.env.WHATSAPP_BAILEYS_MULTI_TENANT_ENABLED === 'false' &&
+        process.env.WHATSAPP_BAILEYS_REAL_SEND_ENABLED === 'false' &&
+        process.env.WHATSAPP_BAILEYS_AUTOMATIC_ENABLED === 'false' &&
+        process.env.WHATSAPP_BAILEYS_SIMULAR_CHECKOUT === 'false' && escopoDemonstracao(e);
+    const numero = '+' + process.env.WHATSAPP_BAILEYS_DEMO_TEST_NUMBER;
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (!permitido() || !/^\+55[1-9]\d{9,10}$/.test(numero) || !uuid.test(mensalidadeId) || !uuid.test(cobrancaId)) {
+        throw new Error('HOMOLOGACAO_BLOQUEADA');
+    }
+    const { env } = await import('../../configuration/env.js');
+    const { resolverOrigensCors } = await import('../../configuration/cors.js');
+    const { resolverOrigemPlataforma } = await import('../pagamentos/pagamento.policy.js');
+    const { pagamentosService } = await import('../pagamentos/pagamentos.routes.js');
+    const { normalizarTelefoneBaileys } = await import('./whatsapp.baileys.telefone.js');
+    const origem = resolverOrigemPlataforma(process.env.WHATSAPP_BAILEYS_CHECKOUT_ORIGIN,
+        resolverOrigensCors(env.CORS_ALLOWED_ORIGINS, env.NODE_ENV), env.NODE_ENV);
+    if (!origem.startsWith('https://')) throw new Error('HOMOLOGACAO_ORIGEM_INVALIDA');
+    const tipo = 'WHATSAPP_TESTE_CHECKOUT';
+    async function carregar() {
+        if (!permitido()) throw new Error('HOMOLOGACAO_BLOQUEADA');
+        const cliente = await db('mensalidades as m')
+            .join('contas_receber as cr', 'cr.id', 'm.conta_receber_id')
+            .join('clientes as c', 'c.id', 'cr.cliente_id')
+            .join('clientes_areas as ca', 'ca.cliente_id', 'c.id')
+            .join('areas_negocio as a', 'a.id', 'ca.area_negocio_id')
+            .join('organizacoes as o', 'o.id', 'c.organizacao_id')
+            .join('cobrancas_pagamento as cp', 'cp.conta_receber_id', 'cr.id')
+            .where({
+                'm.id': mensalidadeId, 'm.organizacao_id': e.organizacao_id, 'm.area_negocio_id': e.area_negocio_id,
+                'cr.organizacao_id': e.organizacao_id, 'cr.area_negocio_id': e.area_negocio_id, 'cr.status': 'PENDENTE',
+                'c.organizacao_id': e.organizacao_id, 'ca.area_negocio_id': e.area_negocio_id,
+                'a.organizacao_id': e.organizacao_id, 'c.ativo': true, 'ca.ativo': true, 'a.ativo': true, 'o.ativo': true,
+                'c.aceite_whatsapp': true, 'cp.id': cobrancaId, 'cp.organizacao_id': e.organizacao_id,
+                'cp.provedor': 'INFINITEPAY', 'cp.status': 'AGUARDANDO_PAGAMENTO',
+            })
+            .whereNull('m.deletado_em').whereNull('cr.deletado_em').whereNull('cr.cancelado_em')
+            .whereNull('c.deletado_em').whereNull('ca.deletado_em').whereNull('a.deletado_em').whereNull('cp.deletado_em')
+            .whereNotNull('c.aceite_whatsapp_em').whereNotNull('c.origem_aceite_whatsapp')
+            .whereRaw("length(trim(c.origem_aceite_whatsapp)) > 0")
+            .where((q) => q.whereNull('c.opt_out_whatsapp_em').orWhereRaw('c.aceite_whatsapp_em > c.opt_out_whatsapp_em'))
+            .whereRaw("cp.payload_checkout->>'redirect_url' = ?", [origem + '/pagamento/retorno'])
+            .whereRaw("cp.payload_checkout->'webhook'->>'url' = ?", [origem + '/api/v1/pagamentos/webhook/infinitepay'])
+            .first('c.id as cliente_id', 'c.telefone', 'cr.id as conta_id');
+        if (!cliente || normalizarTelefoneBaileys(cliente.telefone) !== numero) throw new Error('HOMOLOGACAO_CLIENTE_INELEGIVEL');
+        const revisao = await db('cobrancas_pagamento').where({ conta_receber_id: cliente.conta_id, organizacao_id: e.organizacao_id })
+            .whereNull('deletado_em').whereIn('status', ['CRIACAO_INCERTA', 'PAGO_EM_REVISAO']).first('id');
+        if (revisao) throw new Error('HOMOLOGACAO_RECONCILIACAO_PENDENTE');
+        const view = await pagamentosService.consultarCobranca({
+            organizacaoId: e.organizacao_id, areaNegocioId: e.area_negocio_id, usuarioId: null,
+        }, mensalidadeId);
+        if (!view || view.id !== cobrancaId || view.status !== 'AGUARDANDO_PAGAMENTO' ||
+            !view.checkout_url || !view.url_plataforma || !/^\/pagamento\/[A-Za-z0-9_-]{43}$/.test(view.url_plataforma) ||
+            Number(view.valor) !== 1) throw new Error('HOMOLOGACAO_CHECKOUT_INELEGIVEL');
+        return { clienteId: String(cliente.cliente_id), link: new URL(view.url_plataforma, origem).href };
+    }
+    const inicial = await carregar();
+    const sessao = await consulta(e).first('pareada', 'pausada_em');
+    if (!sessao?.pareada || sessao.pausada_em) throw new Error('HOMOLOGACAO_SESSAO_INDISPONIVEL');
+    await iniciarBaileys(e, 'ROTINA');
+    const s = sessoes.get(id(e));
+    if (!s || s.modo !== 'ROTINA') throw new Error('HOMOLOGACAO_SESSAO_INDISPONIVEL');
+    let mensagemId: string | undefined;
+    try {
+        const limite = Date.now() + 30_000;
+        while (!s.encerrando && s.status !== 'CONECTADO' && Date.now() < limite) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 500));
+        }
+        if (s.encerrando || s.status !== 'CONECTADO' || !s.socket) throw new Error('HOMOLOGACAO_CONEXAO_INDISPONIVEL');
+        s.enviando = true;
+        mensagemId = await db.transaction(async (trx) => {
+            const lease = await trx(tabela).where(e).where('lease_id', s.lease)
+                .where('lease_ate', '>', trx.fn.now()).whereNull('pausada_em').forUpdate().first('lease_id');
+            if (!lease) throw new Error('LEASE_PERDIDO');
+            const anterior = await trx('mensagens').where(e).where({ mensalidade_id: mensalidadeId, tipo })
+                .whereIn('status', ['RESULTADO_INCERTO', 'ENVIADA', 'ENTREGUE', 'LIDA']).first('id');
+            if (anterior) throw new Error('HOMOLOGACAO_JA_REGISTRADA');
+            const [m] = await trx('mensagens').insert({
+                ...e, cliente_id: inicial.clienteId, mensalidade_id: mensalidadeId, canal: 'WHATSAPP',
+                destinatario: numero, tipo, status: 'RESULTADO_INCERTO', provedor: 'BAILEYS',
+                modo_processamento: 'BAILEYS', tentativa: 1, erro_codigo: 'ENVIO_INICIADO',
+            }).returning('id');
+            return m?.id as string | undefined;
+        });
+        if (!mensagemId) throw new Error('HOMOLOGACAO_REGISTRO_INDISPONIVEL');
+        const final = await carregar();
+        if (final.clienteId !== inicial.clienteId || final.link !== inicial.link || s.encerrando ||
+            !(await consulta(e).where('lease_id', s.lease).where('lease_ate', '>', db.fn.now())
+                .whereNull('pausada_em').first('lease_id'))) throw new Error('HOMOLOGACAO_ESTADO_ALTERADO');
+        const msg = await s.socket.sendMessage(numero.slice(1) + '@s.whatsapp.net', {
+            text: '[HOMOLOGAÇÃO ORBE] Teste autorizado de pagamento real de R$ 1,00. Link de teste: ' + final.link,
+        });
+        await s.gravacao;
+        if (!msg?.key?.id) throw new Error('RESULTADO_INCERTO');
+        await db('mensagens').where(e).where({ id: mensagemId, status: 'RESULTADO_INCERTO' })
+            .update({ status: 'ENVIADA', identificador_externo: msg.key.id, enviado_em: db.fn.now(), erro_codigo: null });
+        return { status: 'SUBMETIDO' };
+    } catch (error) {
+        if (mensagemId) {
+            await consulta(e).update({ automatico_ativo: false, pausada_em: db.fn.now(), pausa_motivo: 'RESULTADO_TESTE_INCERTO' });
+            throw new Error('HOMOLOGACAO_RESULTADO_INCERTO');
+        }
+        throw error;
+    } finally {
+        s.enviando = false;
+        await encerrar(s);
+    }
+}
