@@ -59,7 +59,7 @@ export class PagamentosService {
             deps.origens,
             deps.ambiente,
         );
-        this.eventos = new PagamentosEventos(this.repo, this.provider, deps.key, this.now);
+        this.eventos = new PagamentosEventos(this.repo, this.provider, deps.key, deps.now);
     }
 
     lerConfiguracao(contexto: ContextoPagamento) {

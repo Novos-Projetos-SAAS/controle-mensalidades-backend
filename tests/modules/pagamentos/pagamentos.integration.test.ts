@@ -13,7 +13,7 @@ const key = Buffer.alloc(32, 7).toString('base64');
 const clock = new Date('2026-11-25T12:00:00Z');
 after(async () => connection.destroy());
 
-async function fixture(t: TestContext, vencimento = '2026-11-27') {
+async function fixture(t: TestContext, vencimento = '2026-11-27', relogioBanco = false) {
     assert.equal(process.env.AMBIENTE_BANCO, 'teste');
     const org = randomUUID(),
         area = randomUUID(),
@@ -93,7 +93,7 @@ async function fixture(t: TestContext, vencimento = '2026-11-27') {
     const service = new PagamentosService({
         db: connection,
         key: () => key,
-        now: () => clock,
+        now: relogioBanco ? undefined : () => clock,
         origens: () => new Set(['https://plataforma.example']),
         ambiente: () => 'test',
         provider: {
@@ -816,4 +816,43 @@ test('worker com lease substituído durante a consulta externa não produz efeit
     const retained = await connection('eventos_webhook').where('id', event.id).first();
     assert.equal(retained.status, 'PROCESSANDO');
     assert.equal(retained.lease_token, newLease);
+});
+
+
+test('fila real utiliza o relógio PostgreSQL para disponibilidade, retry e lease', async (t) => {
+    const { rows } = await connection.raw(
+        "SELECT clock_timestamp() AS agora, to_char(current_date + 7, 'YYYY-MM-DD') AS vencimento",
+    );
+    const f = await fixture(t, rows[0].vencimento, true);
+    const charge = await f.service.gerarCobranca(f.context, f.mensalidade);
+    const event = await f.service.receberSinal(await identifiers(charge), 'WEBHOOK');
+    const query = () => connection('eventos_webhook').where('id', event.id);
+    const first = await query().first();
+    assert.ok(new Date(first.disponivel_em) >= new Date(rows[0].agora));
+
+    await query().update({ disponivel_em: connection.raw("clock_timestamp() + interval '1 minute'") });
+    await f.service.processarEventos();
+    assert.equal((await query().first()).tentativas, 0);
+
+    await query().update({ disponivel_em: connection.raw("clock_timestamp() - interval '1 second'") });
+    f.failCheck(true);
+    await f.service.processarEventos();
+    const failed = await query().first();
+    assert.equal(failed.status, 'PENDENTE');
+    assert.equal(failed.tentativas, 1);
+    const { rows: afterFailure } = await connection.raw('SELECT clock_timestamp() AS agora');
+    assert.ok(new Date(failed.disponivel_em) > new Date(afterFailure[0].agora));
+    assert.equal(failed.lease_token, null);
+
+    await query().update({
+        status: 'PROCESSANDO',
+        lease_ate: connection.raw("clock_timestamp() - interval '1 second'"),
+        lease_token: randomUUID(),
+    });
+    f.failCheck(false);
+    await f.service.processarEventos();
+    const done = await query().first();
+    assert.equal(done.status, 'CONCLUIDO');
+    assert.equal(done.tentativas, 2);
+    assert.equal((await connection('pagamentos').where('organizacao_id', f.org)).length, 1);
 });
