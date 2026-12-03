@@ -1,0 +1,74 @@
+name: Backup cifrado PostgreSQL para R2
+
+on:
+  schedule:
+    - cron: '17 4 * * *'
+      timezone: America/Sao_Paulo
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: orbe-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    if: vars.ORBE_BACKUP_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      BACKUP_DATABASE_URL: ${{ secrets.ORBE_BACKUP_DATABASE_URL }}
+      BACKUP_EXPECTED_HOST: ${{ vars.ORBE_BACKUP_EXPECTED_HOST }}
+      BACKUP_EXPECTED_DATABASE: ${{ vars.ORBE_BACKUP_EXPECTED_DATABASE }}
+      BACKUP_AGE_RECIPIENT: ${{ vars.ORBE_BACKUP_AGE_RECIPIENT }}
+      R2_ACCOUNT_ID: ${{ vars.ORBE_R2_ACCOUNT_ID }}
+      R2_BUCKET: ${{ vars.ORBE_R2_BACKUP_BUCKET }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.ORBE_R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.ORBE_R2_SECRET_ACCESS_KEY }}
+      HC: ${{ secrets.HEALTHCHECKS_BACKUP_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Preparar cliente PostgreSQL e criptografia
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y age postgresql-client-18
+          echo '/usr/lib/postgresql/18/bin' >> "$GITHUB_PATH"
+      - name: Gerar e verificar backup cifrado
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$HC" && ! "$HC" =~ ^https://hc-ping\.com/[a-fA-F0-9-]{36}$ ]]; then
+            echo 'URL Healthchecks inválida.' >&2; exit 1
+          fi
+          ping() { [[ -z "$HC" ]] || curl --silent --fail --max-time 10 --output /dev/null "$HC$1"; }
+          work=$(mktemp -d)
+          finalizar() {
+            code=$?
+            rm -rf "$work"
+            if [[ "$code" == 0 ]]; then ping '' || exit 1; else ping '/fail' || true; fi
+          }
+          trap finalizar EXIT
+          ping '/start' || true
+          python3 - <<'PY'
+          import os, sys
+          from urllib.parse import urlsplit, parse_qs, unquote
+          try:
+              url = urlsplit(os.environ["BACKUP_DATABASE_URL"])
+              query = parse_qs(url.query, strict_parsing=True)
+              if (url.scheme not in ("postgres", "postgresql")
+                  or not url.hostname or url.hostname != os.environ["BACKUP_EXPECTED_HOST"]
+                  or "-pooler" in url.hostname
+                  or unquote(url.path.lstrip("/")) != os.environ["BACKUP_EXPECTED_DATABASE"]
+                  or query.get("sslmode") not in (["require"], ["verify-full"])
+                  or set(query) - {"sslmode", "channel_binding"}):
+                  raise ValueError()
+          except Exception:
+              print("Destino de backup ou TLS inválido.", file=sys.stderr)
+              sys.exit(1)
+          PY
+          stamp=$(date -u +%Y%m%dT%H%M%SZ)
+          name="orbe-${stamp}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.dump.age"
+          bash scripts/backup/backup-encrypted.sh "$work/$name"
+          bash scripts/backup/upload-r2.sh "$work/$name" "$(date -u +%Y/%m)/$name"

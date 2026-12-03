@@ -156,3 +156,10 @@ test('origem configurada continua prevalecendo entre varias autorizadas', () => 
         'https://app.example.com',
     );
 });
+
+
+test('validade opcional cobre o D+3 sem recriar o checkout', () => {
+    const expiry = expiraCobranca('2026-11-28', new Date('2026-11-27T12:00:00Z'), 3);
+    assert.equal(expiry.toISOString(), '2026-12-02T02:59:59.000Z');
+    assert.ok(expiry > new Date('2026-12-01T21:00:00Z'));
+});

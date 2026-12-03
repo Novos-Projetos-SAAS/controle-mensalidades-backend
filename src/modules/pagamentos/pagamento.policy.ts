@@ -29,11 +29,11 @@ export function deveGerarAutomaticamente(vencimento: string, hoje: string, dias:
     return difference >= 0 && difference <= dias;
 }
 
-export function expiraCobranca(vencimento: string, agora: Date): Date {
+export function expiraCobranca(vencimento: string, agora: Date, diasAdicionais: 0 | 3 = 0): Date {
     if (!Number.isFinite(calendarDate(vencimento)) || !Number.isFinite(agora.getTime())) {
         throw new AppError('Data da cobrança inválida.', 400, 'PAGAMENTO_DATA_INVALIDA');
     }
-    const endOfDueDate = new Date(`${vencimento}T23:59:59-03:00`).getTime();
+    const endOfDueDate = new Date(`${vencimento}T23:59:59-03:00`).getTime() + diasAdicionais * DAY_MS;
     const now = agora.getTime();
     const requested = endOfDueDate > now ? endOfDueDate : now + DAY_MS;
     // O provedor aceita no máximo um ano; 365 dias também cobre anos bissextos.

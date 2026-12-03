@@ -1,0 +1,54 @@
+name: Homologacao InfinitePay - banco descartavel
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pagamentos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: pagamentos_ci
+          POSTGRES_DB: pagamentos_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      NODE_ENV: test
+      AMBIENTE_BANCO: teste
+      DATABASE_URL_TEST: postgresql://postgres:pagamentos_ci@127.0.0.1:5432/pagamentos_ci
+      DB_SSL: "false"
+      CPF_CRYPTO_MODE: transition
+      JWT_SECRET_TEST: ci-pagamentos-ficticio
+      WHATSAPP_META_REAL_SEND_ENABLED: "false"
+      WHATSAPP_BAILEYS_DEMO_ENABLED: "false"
+      WHATSAPP_BAILEYS_REAL_SEND_ENABLED: "false"
+      WHATSAPP_BAILEYS_AUTOMATIC_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Chaves efemeras para banco isolado
+        run: |
+          node -e "const fs=require('node:fs');const {randomBytes}=require('node:crypto');fs.appendFileSync(process.env.GITHUB_ENV,['CPF_ENCRYPTION_KEY='+randomBytes(32).toString('hex'),'CPF_LOOKUP_KEY='+randomBytes(32).toString('hex'),'WHATSAPP_CREDENTIALS_ENCRYPTION_KEY='+randomBytes(32).toString('base64'),'ENCRYPTION_KEY='+randomBytes(32).toString('base64')].join(String.fromCharCode(10))+String.fromCharCode(10))"
+          touch .env.test
+      - run: npm run migrate:latest -- --env test
+      - run: npm run typecheck
+      - name: Testar conciliacao e filas InfinitePay com provedor simulado
+        run: node --env-file=.env.test --import tsx --test tests/modules/pagamentos/credenciais.test.ts tests/modules/pagamentos/policy.test.ts tests/modules/pagamentos/pagamentos.integration.test.ts
+      - run: npm run lint

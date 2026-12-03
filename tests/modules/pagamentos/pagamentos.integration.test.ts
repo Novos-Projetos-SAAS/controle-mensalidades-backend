@@ -6,14 +6,17 @@ import connection from '../../../src/database/connection.js';
 import app from '../../../src/app.js';
 import request from 'supertest';
 import { PagamentosService } from '../../../src/modules/pagamentos/pagamentos.service.js';
-import { cifrarSegredo } from '../../../src/modules/pagamentos/credenciais.js';
+import { cifrarSegredo, criarChaveiroPagamento, decifrarSegredo } from '../../../src/modules/pagamentos/credenciais.js';
+import { rotacionarCredenciaisInfinitePay } from '../../../src/modules/pagamentos/credenciais.rotacao.js';
+import { MonitorInfinitePay } from '../../../src/modules/pagamentos/pagamentos.monitor.js';
+import { executarEscopoBaileys, obterSnapshotBaileys } from '../../../src/modules/whatsapp/whatsapp.baileys.rotina.js';
 import { registrarRecebimentoTransacional } from '../../../src/modules/financeiro/financeiro.service.js';
 
 const key = Buffer.alloc(32, 7).toString('base64');
 const clock = new Date('2026-11-25T12:00:00Z');
 after(async () => connection.destroy());
 
-async function fixture(t: TestContext, vencimento = '2026-11-27') {
+async function fixture(t: TestContext, vencimento = '2026-11-27', relogioBanco = false, diasAdicionaisCheckout: 0 | 3 = 0) {
     assert.equal(process.env.AMBIENTE_BANCO, 'teste');
     const org = randomUUID(),
         area = randomUUID(),
@@ -93,7 +96,8 @@ async function fixture(t: TestContext, vencimento = '2026-11-27') {
     const service = new PagamentosService({
         db: connection,
         key: () => key,
-        now: () => clock,
+        diasAdicionaisCheckout,
+        ...(relogioBanco ? {} : { now: () => clock }),
         origens: () => new Set(['https://plataforma.example']),
         ambiente: () => 'test',
         provider: {
@@ -124,6 +128,10 @@ async function fixture(t: TestContext, vencimento = '2026-11-27') {
         'https://plataforma.example',
     );
     t.after(async () => {
+        await connection('mensagens').where('organizacao_id', org).del();
+        await connection('tarefas_mensagem').where('organizacao_id', org).del();
+        await connection('whatsapp_baileys_sessoes').where('organizacao_id', org).del();
+        await connection('clientes_areas').where('cliente_id', cliente).del();
         await connection('eventos_webhook').where('organizacao_id', org).del();
         await connection('transacoes_pagamento').where('organizacao_id', org).del();
         await connection('pagamentos').where('organizacao_id', org).del();
@@ -816,4 +824,240 @@ test('worker com lease substituído durante a consulta externa não produz efeit
     const retained = await connection('eventos_webhook').where('id', event.id).first();
     assert.equal(retained.status, 'PROCESSANDO');
     assert.equal(retained.lease_token, newLease);
+});
+
+
+test('fila real utiliza o relógio PostgreSQL para disponibilidade, retry e lease', async (t) => {
+    const { rows } = await connection.raw(
+        "SELECT clock_timestamp() AS agora, to_char(current_date + 7, 'YYYY-MM-DD') AS vencimento",
+    );
+    const f = await fixture(t, rows[0].vencimento, true);
+    const charge = await f.service.gerarCobranca(f.context, f.mensalidade);
+    const event = await f.service.receberSinal(await identifiers(charge), 'WEBHOOK');
+    const query = () => connection('eventos_webhook').where('id', event.id);
+    const first = await query().first();
+    assert.ok(new Date(first.disponivel_em) >= new Date(rows[0].agora));
+
+    await query().update({ disponivel_em: connection.raw("clock_timestamp() + interval '1 minute'") });
+    await f.service.processarEventos();
+    assert.equal((await query().first()).tentativas, 0);
+
+    await query().update({ disponivel_em: connection.raw("clock_timestamp() - interval '1 second'") });
+    f.failCheck(true);
+    await f.service.processarEventos();
+    const failed = await query().first();
+    assert.equal(failed.status, 'PENDENTE');
+    assert.equal(failed.tentativas, 1);
+    const { rows: afterFailure } = await connection.raw('SELECT clock_timestamp() AS agora');
+    assert.ok(new Date(failed.disponivel_em) > new Date(afterFailure[0].agora));
+    assert.equal(failed.lease_token, null);
+
+    await query().update({
+        status: 'PROCESSANDO',
+        lease_ate: connection.raw("clock_timestamp() - interval '1 second'"),
+        lease_token: randomUUID(),
+    });
+    f.failCheck(false);
+    await f.service.processarEventos();
+    const done = await query().first();
+    assert.equal(done.status, 'CONCLUIDO');
+    assert.equal(done.tentativas, 2);
+    assert.equal((await connection('pagamentos').where('organizacao_id', f.org)).length, 1);
+});
+
+
+test('rotação preserva snapshots e tokens, bloqueia dados ilegíveis e é idempotente', async (t) => {
+    const f = await fixture(t);
+    const charge = await f.service.gerarCobranca(f.context, f.mensalidade);
+    const token = tokenOf(charge);
+    const rows = () => connection('cobrancas_pagamento').where('id', charge.id);
+    const before = await rows().first();
+    const nova = Buffer.alloc(32, 19).toString('base64');
+    const ring = criarChaveiroPagamento(nova, key, true);
+
+    const preview = await rotacionarCredenciaisInfinitePay(connection, f.org, ring, false);
+    assert.equal(preview.pendentes, 3);
+    assert.equal(preview.alterados, 0);
+    assert.equal((await rows().first()).token_criptografado, before.token_criptografado);
+
+    await rows().update({ token_criptografado: 'ilegivel' });
+    const blocked = await rotacionarCredenciaisInfinitePay(connection, f.org, ring, true);
+    assert.equal(blocked.ilegiveis, 1);
+    assert.equal(blocked.alterados, 0);
+    assert.equal((await rows().first()).credencial_snapshot, before.credencial_snapshot);
+    await rows().update({ token_criptografado: before.token_criptografado });
+
+    const applied = await rotacionarCredenciaisInfinitePay(connection, f.org, ring, true);
+    assert.equal(applied.alterados, 3);
+    const after = await rows().first();
+    assert.equal(after.token_hash, before.token_hash);
+    assert.equal(after.checkout_url, before.checkout_url);
+    assert.equal(after.status, before.status);
+    assert.equal(decifrarSegredo(after.token_criptografado, nova, `cobranca:${f.org}:${charge.id}`), token);
+    assert.equal(decifrarSegredo(after.credencial_snapshot, nova, `infinitepay:${f.org}:lojista`), 'inchk_test_only');
+    const repeated = await rotacionarCredenciaisInfinitePay(connection, f.org, ring, true);
+    assert.equal(repeated.alterados, 0);
+    assert.equal(repeated.atuais, 3);
+});
+
+
+test('monitor administrativo limita escopo, audita reprocessamento e não duplica baixa', async (t) => {
+    const f = await fixture(t);
+    const other = await fixture(t);
+    const charge = await f.service.gerarCobranca(f.context, f.mensalidade);
+    const event = await f.service.receberSinal(await identifiers(charge), 'WEBHOOK');
+    const monitor = new MonitorInfinitePay(connection);
+    const events = () => connection('eventos_webhook').where('id', event.id);
+    await events().update({ status: 'FALHOU', tentativas: 8, erro: 'INFINITEPAY_CREDENCIAL_INVALIDA', disponivel_em: connection.raw("clock_timestamp() - interval '1 minute'") });
+    const own = await monitor.listar(f.context, 'PENDENCIAS', 1);
+    assert.equal(own.items.length, 1);
+    assert.equal(own.items[0].id, event.id);
+    assert.equal(own.items[0].pode_reprocessar, true);
+    assert.equal('payload' in own.items[0], false);
+    assert.equal('lease_token' in own.items[0], false);
+    assert.equal((await monitor.listar(other.context, 'TODOS', 1)).items.length, 0);
+    const wrongArea = { ...f.context, areaNegocioId: other.area };
+    assert.equal((await monitor.listar(wrongArea, 'TODOS', 1)).items.length, 0);
+    await assert.rejects(monitor.reprocessar(other.context, event.id), /Evento não encontrado/);
+    await assert.rejects(monitor.reprocessar(wrongArea, event.id), /Evento não encontrado/);
+    await events().update({ lease_token: randomUUID(), lease_ate: connection.raw("clock_timestamp() + interval '1 minute'") });
+    await assert.rejects(monitor.reprocessar(f.context, event.id), /não está disponível/);
+    await events().update({ lease_token: null, lease_ate: null });
+    const attempts = await Promise.allSettled([monitor.reprocessar(f.context, event.id), monitor.reprocessar(f.context, event.id)]);
+    assert.equal(attempts.filter((a) => a.status === 'fulfilled').length, 1);
+    assert.equal((await connection('registros_auditoria').where({ recurso_id: event.id, acao: 'INFINITEPAY.REPROCESSAR_EVENTO' })).length, 1);
+    assert.equal((await connection('pagamentos').where('organizacao_id', f.org)).length, 0);
+    await events().update({ disponivel_em: clock });
+    await f.service.processarEventos();
+    assert.equal((await events().first()).status, 'CONCLUIDO');
+    await assert.rejects(monitor.reprocessar(f.context, event.id), /não está disponível/);
+    assert.equal((await connection('pagamentos').where('organizacao_id', f.org)).length, 1);
+    assert.equal((await request(app).get('/api/v1/financeiro/infinitepay/eventos')).status, 401);
+    assert.equal((await request(app).post(`/api/v1/financeiro/infinitepay/eventos/${event.id}/reprocessar`)).status, 401);
+});
+
+test('token antigo ilegível não impede consultar mensalidade nem expõe checkout administrativo', async (t) => {
+    const f = await fixture(t);
+    const charge = await f.service.gerarCobranca(f.context, f.mensalidade);
+    await connection('cobrancas_pagamento').where('id', charge.id).update({ token_criptografado: 'ilegivel' });
+    const result = await f.service.consultarCobranca(f.context, f.mensalidade);
+    assert.equal(result?.url_plataforma, null);
+    assert.equal(result?.checkout_url, null);
+    assert.equal(result?.ultimo_erro, 'INFINITEPAY_TOKEN_INDISPONIVEL');
+    assert.equal(result?.requer_conferencia, true);
+});
+
+
+test('sinal pendente bloqueia novo checkout e lembrete até a verificação oficial', async (t) => {
+    const f = await fixture(t);
+    const charge = await f.service.gerarCobranca(f.context, f.mensalidade);
+    const token = tokenOf(charge);
+    const event = await f.service.receberSinal(await identifiers(charge), 'WEBHOOK');
+    const pending = await f.service.consultarPublica(token);
+    assert.equal(pending.status, 'PAGAMENTO_EM_PROCESSAMENTO');
+    assert.equal(pending.checkout_url, null);
+    assert.equal((await f.service.consultarCobranca(f.context, f.mensalidade))?.url_plataforma, null);
+    await assert.rejects(f.service.gerarCobranca(f.context, f.mensalidade), /pagamento em conferência/);
+    assert.equal(f.creates, 1);
+    assert.equal((await connection('pagamentos').where('organizacao_id', f.org)).length, 0);
+    await connection('eventos_webhook').where('id', event.id).update({ status: 'FALHOU', tentativas: 8, erro: 'INFINITEPAY_CREDENCIAL_INVALIDA', disponivel_em: clock });
+    assert.equal((await f.service.consultarPublica(token)).status, 'PAGO_EM_REVISAO');
+    await f.service.conciliar(f.context, charge.id, event.payload);
+    assert.equal((await f.service.consultarPublica(token)).status, 'PAGO_VERIFICADO');
+    assert.equal((await connection('pagamentos').where('organizacao_id', f.org)).length, 1);
+});
+
+
+async function prepararRotina(f: Awaited<ReturnType<typeof fixture>>) {
+    await connection('clientes').where('id', f.cliente).update({
+        telefone: '+5511999999999', aceite_whatsapp: true, aceite_whatsapp_em: clock,
+        origem_aceite_whatsapp: 'TESTE_FIXTURE',
+    });
+    const e = { organizacao_id: f.org, area_negocio_id: f.area };
+    await connection('clientes_areas').insert({ cliente_id: f.cliente, area_negocio_id: f.area, ativo: true });
+    await connection('whatsapp_baileys_sessoes').insert({ ...e, automatico_ativo: true });
+    return { ...e, limite_diario: 20, lembrete_d1: true, lembrete_d0: true, lembrete_d3: true, cursor_mensalidade_id: null };
+}
+
+test('rotina Baileys agenda D-1, D0 e D+3, com banco real e transporte sem rede', async (t) => {
+    const f = await fixture(t, '2026-11-27', false, 3);
+    const config = await prepararRotina(f);
+    const charge = await f.service.gerarCobranca(f.context, f.mensalidade);
+    assert.equal(new Date(charge.expira_em!).toISOString(), '2026-12-01T02:59:59.000Z');
+    let chamadas = 0;
+    let encerradas = 0;
+    let agora = clock;
+    const deps = {
+        snapshot: (e: { organizacao_id: string; area_negocio_id: string }, id: string, sim: boolean) => obterSnapshotBaileys(e, id, sim, f.service, () => 'https://plataforma.example'),
+        abrir: async () => ({
+            enviar: async (destinatario: string, texto: string) => {
+                assert.equal(destinatario, '+5511999999999');
+                assert.ok(texto.includes('/pagamento/'));
+                chamadas++;
+                return randomUUID();
+            },
+            encerrar: async () => { encerradas++; },
+        }),
+        agora: () => agora,
+        origemConfigurada: () => true,
+    };
+    for (const dia of ['2026-11-26', '2026-11-27', '2026-11-30']) {
+        agora = new Date(dia + 'T12:00:00Z');
+        assert.equal((await executarEscopoBaileys(config, agora, false, deps)).enviadas, 1);
+        assert.equal((await executarEscopoBaileys(config, agora, false, deps)).enviadas, 0);
+    }
+    assert.equal(chamadas, 3);
+    assert.equal(encerradas, 3);
+    const tasks = await connection('tarefas_mensagem').where({ organizacao_id: f.org, provedor_execucao: 'BAILEYS' });
+    assert.deepEqual(tasks.map((x) => x.lembrete_tipo).sort(), ['D+3', 'D-1', 'D0']);
+    assert.ok(tasks.every((x) => x.status === 'ENVIADA' && x.tentativas === 1));
+    assert.equal(f.creates, 1);
+});
+
+test('rotina Baileys revalida conciliação e consentimento antes do envio e nunca repete resultado incerto', async (t) => {
+    const f = await fixture(t, '2026-11-25');
+    const config = await prepararRotina(f);
+    const charge = await f.service.gerarCobranca(f.context, f.mensalidade);
+    let chamadas = 0;
+    let snapshots = 0;
+    const deps = {
+        snapshot: async (e: { organizacao_id: string; area_negocio_id: string }, id: string, sim: boolean) => {
+            snapshots++;
+            if (snapshots === 3) await f.service.receberSinal(await identifiers(charge), 'WEBHOOK');
+            return obterSnapshotBaileys(e, id, sim, f.service, () => 'https://plataforma.example');
+        },
+        abrir: async () => ({
+            enviar: async () => { chamadas++; throw new Error('envio indevido'); },
+            encerrar: async () => {},
+        }),
+        agora: () => clock,
+        origemConfigurada: () => true,
+    };
+    const result = await executarEscopoBaileys(config, clock, false, deps);
+    assert.equal(result.enviadas, 0);
+    assert.equal(chamadas, 0);
+    const task = await connection('tarefas_mensagem').where({ organizacao_id: f.org, lembrete_tipo: 'D0' }).first();
+    assert.equal(task.status, 'CANCELADA');
+    assert.equal(task.codigo_resultado, 'ESTADO_ALTERADO_ANTES_DO_ENVIO');
+    await f.service.processarEventos();
+    assert.equal((await executarEscopoBaileys(config, clock, false, deps)).enviadas, 0);
+    assert.equal(chamadas, 0);
+
+    const other = await fixture(t, '2026-11-25');
+    const otherConfig = await prepararRotina(other);
+    await other.service.gerarCobranca(other.context, other.mensalidade);
+    const otherDeps = {
+        ...deps,
+        snapshot: (e: { organizacao_id: string; area_negocio_id: string }, id: string, sim: boolean) => obterSnapshotBaileys(e, id, sim, other.service, () => 'https://plataforma.example'),
+        abrir: async () => ({
+            enviar: async () => { chamadas++; throw new Error('timeout simulado'); },
+            encerrar: async () => {},
+        }),
+    };
+    assert.equal((await executarEscopoBaileys(otherConfig, clock, false, otherDeps)).incertas, 1);
+    const session = await connection('whatsapp_baileys_sessoes').where({ organizacao_id: other.org, area_negocio_id: other.area }).first();
+    assert.equal(session.automatico_ativo, false);
+    assert.equal(session.pausa_motivo, 'RESULTADO_ENVIO_INCERTO');
+    assert.equal((await executarEscopoBaileys(otherConfig, clock, false, otherDeps)).enviadas, 0);
+    assert.equal(chamadas, 1);
 });

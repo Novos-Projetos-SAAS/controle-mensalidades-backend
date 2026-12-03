@@ -8,7 +8,11 @@ export type PosseEvento = {
     lease_token: string;
 };
 
-export async function exigirPosseEvento(trx: Knex.Transaction, evento: PosseEvento, agora: Date) {
+export async function exigirPosseEvento(
+    trx: Knex.Transaction,
+    evento: PosseEvento,
+    agora: Date | Knex.Raw,
+) {
     const owned = await trx('eventos_webhook')
         .where({
             id: evento.id,

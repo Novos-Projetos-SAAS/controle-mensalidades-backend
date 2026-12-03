@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
+import type { Knex } from 'knex';
 import AppError from '../../shared/errors/AppError.js';
 import { exigirPosseEvento } from './evento-lease.js';
 import { registrarRecebimentoTransacional } from '../financeiro/financeiro.service.js';
 import { converterValorCentavos } from '../financeiro/financeiro.validator.js';
-import { decifrarSegredo } from './credenciais.js';
+import { decifrarSegredo, type ChavePagamento } from './credenciais.js';
 import { validatePaymentCheck } from './infinitepay.provider.js';
 import { PagamentosRepository, type EventoPagamento } from './pagamentos.repository.js';
 import { validarSinalPagamento } from './pagamentos.validator.js';
@@ -25,9 +26,27 @@ export class PagamentosEventos {
     constructor(
         private readonly repo: PagamentosRepository,
         private readonly provider: PagamentoProvider,
-        private readonly key: () => string | undefined,
-        private readonly now: () => Date,
+        private readonly key: () => ChavePagamento,
+        private readonly now?: () => Date,
     ) {}
+
+    // The injected clock is for deterministic tests. Production leases and retries
+    // must not depend on the wall clock of an individual worker.
+    private instante(db: Knex = this.repo.db) {
+        return this.now ? this.now() : db.raw('clock_timestamp()');
+    }
+
+    private depois(db: Knex, ms: number) {
+        return this.now
+            ? new Date(this.now().getTime() + ms)
+            : db.raw("clock_timestamp() + (? * interval '1 millisecond')", [ms]);
+    }
+
+    private async dataAtual(db: Knex): Promise<Date> {
+        if (this.now) return this.now();
+        const result = await db.raw('SELECT clock_timestamp() AS agora');
+        return new Date(result.rows[0].agora);
+    }
 
     async receber(
         value: unknown,
@@ -55,8 +74,8 @@ export class PagamentosEventos {
                 identificador_externo: identity,
                 tipo_evento: signal.event_type,
                 payload: { ...signal, origem },
-                recebido_em: this.now(),
-                disponivel_em: this.now(),
+                recebido_em: this.instante(db),
+                disponivel_em: this.instante(db),
             })
             .onConflict()
             .ignore()
@@ -67,14 +86,13 @@ export class PagamentosEventos {
             .first();
         if (!existing)
             throw new AppError('Evento indisponível.', 503, 'PAGAMENTO_EVENTO_INDISPONIVEL');
-        if (
-            existing.status === 'FALHOU' &&
-            (origem === 'ADMIN' || new Date(existing.disponivel_em) <= this.now())
-        ) {
-            await db('eventos_webhook').where('id', existing.id).where('status', 'FALHOU').update({
+        if (existing.status === 'FALHOU') {
+            const retry = db('eventos_webhook').where('id', existing.id).where('status', 'FALHOU');
+            if (origem !== 'ADMIN') retry.where('disponivel_em', '<=', this.instante(db));
+            await retry.update({
                 status: 'PENDENTE',
                 tentativas: 0,
-                disponivel_em: this.now(),
+                disponivel_em: this.instante(db),
                 erro: null,
             });
         }
@@ -90,12 +108,12 @@ export class PagamentosEventos {
                         .where((pending) =>
                             pending
                                 .where('status', 'PENDENTE')
-                                .where('disponivel_em', '<=', this.now()),
+                                .where('disponivel_em', '<=', this.instante(trx)),
                         )
                         .orWhere((stale) =>
                             stale
                                 .where('status', 'PROCESSANDO')
-                                .where('lease_ate', '<=', this.now()),
+                                .where('lease_ate', '<=', this.instante(trx)),
                         ),
                 );
             if (id) query.where('id', id);
@@ -107,7 +125,7 @@ export class PagamentosEventos {
                     status: 'PROCESSANDO',
                     tentativas: row.tentativas + 1,
                     lease_token: randomUUID(),
-                    lease_ate: new Date(this.now().getTime() + 30000),
+                    lease_ate: this.depois(trx, 30000),
                 })
                 .returning('*');
             return claimed!;
@@ -118,7 +136,7 @@ export class PagamentosEventos {
         return this.repo
             .db('eventos_webhook')
             .where({ id: event.id, status: 'PROCESSANDO', lease_token: event.lease_token })
-            .where('lease_ate', '>', this.now());
+            .where('lease_ate', '>', this.instante());
     }
 
     async processar(id?: string) {
@@ -129,7 +147,7 @@ export class PagamentosEventos {
                 // These unsigned signals are evidence for an operator, never authority to reverse a receipt.
                 await this.owned(event).update({
                     status: 'REVISAO',
-                    processado_em: this.now(),
+                    processado_em: this.instante(),
                     lease_token: null,
                     lease_ate: null,
                     erro: 'EVENTO_EXIGE_CONFERENCIA',
@@ -168,7 +186,7 @@ export class PagamentosEventos {
                     identifiers,
                 );
                 await this.repo.db.transaction(async (trx) => {
-                    await exigirPosseEvento(trx, event, this.now());
+                    await exigirPosseEvento(trx, event, this.instante(trx));
                     const conta = await this.repo
                         .contaDaCobranca(trx, charge)
                         .forUpdate('cr')
@@ -197,7 +215,7 @@ export class PagamentosEventos {
                             capture_method: checked.capture_method,
                             installments: checked.installments,
                             status: eligible ? 'APLICADO' : 'REVISAO',
-                            verificado_em: this.now(),
+                            verificado_em: this.instante(trx),
                         })
                         .onConflict(['provedor', 'transaction_nsu'])
                         .ignore()
@@ -231,7 +249,7 @@ export class PagamentosEventos {
                                 valor: current.valor,
                                 forma_pagamento:
                                     checked.capture_method === 'pix' ? 'PIX' : 'CARTAO_CREDITO',
-                                pago_em: this.now().toISOString(),
+                                pago_em: (await this.dataAtual(trx)).toISOString(),
                             },
                             { cobrancaId: charge.id, transactionNsu: identifiers.transaction_nsu },
                         );
@@ -243,7 +261,7 @@ export class PagamentosEventos {
                 });
                 await this.owned(event).update({
                     status: 'CONCLUIDO',
-                    processado_em: this.now(),
+                    processado_em: this.instante(),
                     lease_token: null,
                     lease_ate: null,
                     erro: null,
@@ -267,7 +285,7 @@ export class PagamentosEventos {
                                 status: 'PROCESSANDO',
                                 lease_token: event.lease_token,
                             })
-                            .where('lease_ate', '>', this.now())
+                            .where('lease_ate', '>', this.instante(trx))
                             .forUpdate()
                             .first('id');
                         if (!owned) return;
@@ -286,8 +304,9 @@ export class PagamentosEventos {
                     erro: code,
                     lease_token: null,
                     lease_ate: null,
-                    disponivel_em: new Date(
-                        this.now().getTime() + Math.min(300000, 5000 * 2 ** event.tentativas),
+                    disponivel_em: this.depois(
+                        this.repo.db,
+                        Math.min(300000, 5000 * 2 ** event.tentativas),
                     ),
                     resultado: evidenciaPublicavel(official),
                 });
