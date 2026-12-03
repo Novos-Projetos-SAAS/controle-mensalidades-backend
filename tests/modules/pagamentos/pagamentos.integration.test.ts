@@ -940,3 +940,23 @@ test('token antigo ilegível não impede consultar mensalidade nem expõe checko
     assert.equal(result?.ultimo_erro, 'INFINITEPAY_TOKEN_INDISPONIVEL');
     assert.equal(result?.requer_conferencia, true);
 });
+
+
+test('sinal pendente bloqueia novo checkout e lembrete até a verificação oficial', async (t) => {
+    const f = await fixture(t);
+    const charge = await f.service.gerarCobranca(f.context, f.mensalidade);
+    const token = tokenOf(charge);
+    const event = await f.service.receberSinal(await identifiers(charge), 'WEBHOOK');
+    const pending = await f.service.consultarPublica(token);
+    assert.equal(pending.status, 'PAGAMENTO_EM_PROCESSAMENTO');
+    assert.equal(pending.checkout_url, null);
+    assert.equal((await f.service.consultarCobranca(f.context, f.mensalidade))?.url_plataforma, null);
+    await assert.rejects(f.service.gerarCobranca(f.context, f.mensalidade), /pagamento em conferência/);
+    assert.equal(f.creates, 1);
+    assert.equal((await connection('pagamentos').where('organizacao_id', f.org)).length, 0);
+    await connection('eventos_webhook').where('id', event.id).update({ status: 'FALHOU', tentativas: 8, erro: 'INFINITEPAY_CREDENCIAL_INVALIDA', disponivel_em: clock });
+    assert.equal((await f.service.consultarPublica(token)).status, 'PAGO_EM_REVISAO');
+    await f.service.conciliar(f.context, charge.id, event.payload);
+    assert.equal((await f.service.consultarPublica(token)).status, 'PAGO_VERIFICADO');
+    assert.equal((await connection('pagamentos').where('organizacao_id', f.org)).length, 1);
+});

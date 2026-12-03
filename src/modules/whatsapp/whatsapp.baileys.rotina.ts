@@ -12,6 +12,7 @@ import { abrirBaileysRotina, escopoDemonstracao, type EscopoBaileys } from './wh
 import { janelaWhatsappAberta } from './whatsapp.janela.js';
 import { checkoutSimuladoPermitido, LINK_CHECKOUT_SIMULADO, identificarMensagemSimulada } from './whatsapp.baileys.simulacao.js';
 import { normalizarTelefoneBaileys } from './whatsapp.baileys.telefone.js';
+import { estadoConciliacaoInfinitePay } from '../pagamentos/pagamentos.conciliacao.js';
 
 type Tarefa = { id: string; cliente_id: string; mensalidade_id: string; lembrete_tipo: TipoLembreteWhatsapp; tentativas: number };
 const provedor = 'BAILEYS';
@@ -53,15 +54,7 @@ async function snapshot(e: EscopoBaileys, mensalidadeId: string, simulacao: bool
     const saldo = total - pago;
     const charge = await db('cobrancas_pagamento').where({ organizacao_id: e.organizacao_id, conta_receber_id: conta.conta_receber_id })
         .whereNull('deletado_em').orderBy('criado_em', 'desc').first('id', 'provedor', 'status', 'payload_checkout');
-    const eventoPendente = await db('eventos_webhook as ev')
-        .join('cobrancas_pagamento as cp', function () {
-            this.on('cp.organizacao_id', '=', 'ev.organizacao_id').andOn('cp.provedor', '=', 'ev.provedor')
-                .andOn('cp.identificador_externo', '=', db.raw("ev.payload->>'order_nsu'"));
-        })
-        .where({ 'ev.organizacao_id': e.organizacao_id, 'cp.conta_receber_id': conta.conta_receber_id,
-            'ev.provedor': 'INFINITEPAY', 'ev.tipo_evento': 'paid' })
-        .whereNull('ev.deletado_em').whereIn('ev.status', ['PENDENTE', 'PROCESSANDO', 'FALHOU', 'REVISAO'])
-        .first('ev.id');
+    const eventoPendente = await estadoConciliacaoInfinitePay(db, e.organizacao_id, conta.conta_receber_id);
     const revisao = Boolean(eventoPendente) || !!(await db('cobrancas_pagamento').where({ organizacao_id: e.organizacao_id, conta_receber_id: conta.conta_receber_id })
         .whereIn('status', ['PAGO_EM_REVISAO', 'CRIACAO_INCERTA']).first('id'));
     let situacao: SnapshotMensalidadeWhatsapp['situacao'] = conta.cancelado_em || conta.status_conta === 'CANCELADO' ? 'CANCELADO'

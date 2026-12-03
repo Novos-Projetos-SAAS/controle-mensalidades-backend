@@ -21,6 +21,7 @@ import { validarTokenPagamento } from './pagamentos.validator.js';
 import type { PagamentoProvider } from './types.js';
 import { situacaoFinanceiraCobranca } from './situacao-cobranca.js';
 import { montarClienteCheckout } from './cliente-checkout.js';
+import { estadoConciliacaoInfinitePay } from './pagamentos.conciliacao.js';
 
 const ativas = [
     'AGUARDANDO_CRIACAO',
@@ -89,6 +90,8 @@ export class PagamentosService {
                     409,
                     'COBRANCA_SEM_SALDO',
                 );
+            if (await estadoConciliacaoInfinitePay(trx, contexto.organizacaoId, conta.conta_receber_id))
+                throw new AppError('Existe um pagamento em conferência. Não gere outra cobrança.', 409, 'PAGAMENTO_CONCILIACAO_PENDENTE');
             const monthly = await trx('mensalidades')
                 .where({ id: mensalidadeId, organizacao_id: contexto.organizacaoId })
                 .select('assinatura_id')
@@ -324,7 +327,7 @@ export class PagamentosService {
         const view = await this.visaoPublica(charge);
         let urlPlataforma: string | null = null;
         let tokenIndisponivel = false;
-        if (!['QUITADO', 'SALDO_ATUALIZADO', 'PAGO_VERIFICADO', 'CANCELADO'].includes(view.status)) {
+        if (!['QUITADO', 'SALDO_ATUALIZADO', 'PAGO_VERIFICADO', 'CANCELADO', 'PAGAMENTO_EM_PROCESSAMENTO', 'PAGO_EM_REVISAO'].includes(view.status)) {
             try {
                 urlPlataforma = `/pagamento/${this.token(charge)}`;
             } catch (error) {
@@ -338,7 +341,7 @@ export class PagamentosService {
             checkout_url: tokenIndisponivel ? null : view.checkout_url,
             url_plataforma: urlPlataforma,
             ultimo_erro: tokenIndisponivel ? 'INFINITEPAY_TOKEN_INDISPONIVEL' : charge.ultimo_erro,
-            requer_conferencia: tokenIndisponivel || charge.status === 'PAGO_EM_REVISAO',
+            requer_conferencia: tokenIndisponivel || view.status === 'PAGO_EM_REVISAO',
         };
     }
 
@@ -360,12 +363,16 @@ export class PagamentosService {
             charge.status === 'AGUARDANDO_PAGAMENTO' && new Date(charge.expira_em) <= this.now()
                 ? 'EXPIRADO'
                 : charge.status;
-        const { status, pagavel: payable } = situacaoFinanceiraCobranca(
+        const base = situacaoFinanceiraCobranca(
             conta,
             saldo,
             converterValorCentavos(charge.valor),
             original,
         );
+        const conciliacao = ['QUITADO', 'PAGO_VERIFICADO', 'CANCELADO', 'PAGO_EM_REVISAO'].includes(base.status)
+            ? null : await estadoConciliacaoInfinitePay(this.deps.db, charge.organizacao_id, charge.conta_receber_id);
+        const status = conciliacao ?? base.status;
+        const payable = !conciliacao && base.pagavel;
         return {
             provedor: 'INFINITEPAY',
             status,
