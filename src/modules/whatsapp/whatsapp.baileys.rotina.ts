@@ -41,9 +41,13 @@ function clienteElegivel(e: EscopoBaileys, numero?: string, clienteTeste?: strin
     if (clienteTeste) query.where('c.id', clienteTeste);
     return query;
 }
-async function snapshot(e: EscopoBaileys, mensalidadeId: string, simulacao: boolean): Promise<SnapshotMensalidadeWhatsapp | null> {
+export async function obterSnapshotBaileys(
+    e: EscopoBaileys, mensalidadeId: string, simulacao: boolean,
+    financeiro: Pick<typeof pagamentosService, 'repo' | 'consultarCobranca'> = pagamentosService,
+    resolverOrigem = () => resolverOrigemPlataforma(process.env.WHATSAPP_BAILEYS_CHECKOUT_ORIGIN, resolverOrigensCors(env.CORS_ALLOWED_ORIGINS, env.NODE_ENV), env.NODE_ENV),
+): Promise<SnapshotMensalidadeWhatsapp | null> {
     const contexto = { organizacaoId: e.organizacao_id, areaNegocioId: e.area_negocio_id, usuarioId: null };
-    const conta = await pagamentosService.repo.conta(db, mensalidadeId, contexto)
+    const conta = await financeiro.repo.conta(db, mensalidadeId, contexto)
         .whereNull('m.deletado_em').whereNull('cr.deletado_em').select('cr.cliente_id as cliente_id', 'm.atualizado_em as versao').first();
     if (!conta) return null;
     const extra = conta as typeof conta & { cliente_id: string; versao: Date | string };
@@ -73,11 +77,11 @@ async function snapshot(e: EscopoBaileys, mensalidadeId: string, simulacao: bool
     } else if (charge && ['ABERTO', 'PARCIAL'].includes(situacao) && charge.status === 'AGUARDANDO_PAGAMENTO') {
         const view = charge.provedor === 'ABACATEPAY'
             ? await abacatePayService.consultarCobranca(contexto, mensalidadeId)
-            : charge.provedor === 'INFINITEPAY' ? await pagamentosService.consultarCobranca(contexto, mensalidadeId) : null;
+            : charge.provedor === 'INFINITEPAY' ? await financeiro.consultarCobranca(contexto, mensalidadeId) : null;
         if (view && view.id === charge.id && view.status === 'AGUARDANDO_PAGAMENTO' && view.checkout_url &&
             view.url_plataforma && /^\/pagamento\/[A-Za-z0-9_-]{43}$/.test(view.url_plataforma) &&
             converterValorCentavos(String(view.valor)) === saldo) {
-            const origem = resolverOrigemPlataforma(process.env.WHATSAPP_BAILEYS_CHECKOUT_ORIGIN, resolverOrigensCors(env.CORS_ALLOWED_ORIGINS, env.NODE_ENV), env.NODE_ENV);
+            const origem = resolverOrigem();
             const callbacks = charge.payload_checkout;
             const origemCorreta = charge.provedor !== 'INFINITEPAY' ||
                 (callbacks?.redirect_url === origem + '/pagamento/retorno' &&
@@ -99,7 +103,21 @@ async function cancelar(e: EscopoBaileys, t: Tarefa, motivo: string, fila: strin
 type ConfiguracaoRotina = EscopoBaileys & { limite_diario: number; lembrete_d1: boolean;
     lembrete_d0: boolean; lembrete_d3: boolean; cursor_mensalidade_id: string | null };
 
-async function executarEscopo(config: ConfiguracaoRotina, agora: Date, simulacao: boolean) {
+type DependenciasRotina = {
+    snapshot: (e: EscopoBaileys, mensalidadeId: string, simulacao: boolean) => Promise<SnapshotMensalidadeWhatsapp | null>;
+    abrir: typeof abrirBaileysRotina;
+    agora: () => Date;
+    origemConfigurada: () => boolean;
+};
+const dependenciasReais: DependenciasRotina = {
+    snapshot: obterSnapshotBaileys,
+    abrir: abrirBaileysRotina,
+    agora: () => new Date(),
+    origemConfigurada: () => Boolean(process.env.WHATSAPP_BAILEYS_CHECKOUT_ORIGIN),
+};
+
+// Internal function: HTTP always uses the real dependencies and global safety gates.
+export async function executarEscopoBaileys(config: ConfiguracaoRotina, agora: Date, simulacao: boolean, deps: DependenciasRotina) {
     const org = config.organizacao_id;
     const area = config.area_negocio_id;
     const e: EscopoBaileys = { organizacao_id: org, area_negocio_id: area };
@@ -107,7 +125,7 @@ async function executarEscopo(config: ConfiguracaoRotina, agora: Date, simulacao
     const clienteTeste = simulacao ? process.env.WHATSAPP_BAILEYS_SIMULAR_CLIENTE_ID : undefined;
     const fila = simulacao ? 'BAILEYS_SIMULACAO' : provedor;
     if ((simulacao && (!checkoutSimuladoPermitido(process.env, e) || !clienteTeste || !numero)) ||
-        (numero && !/^\+55[1-9]\d{9,10}$/.test(numero)) || (!simulacao && !process.env.WHATSAPP_BAILEYS_CHECKOUT_ORIGIN)) {
+        (numero && !/^\+55[1-9]\d{9,10}$/.test(numero)) || (!simulacao && !deps.origemConfigurada())) {
         return { status: 'CONFIGURACAO_INCOMPLETA', enviadas: 0, incertas: 0 };
     }
     const dia = dataSaoPaulo(agora);
@@ -129,7 +147,7 @@ async function executarEscopo(config: ConfiguracaoRotina, agora: Date, simulacao
     if (!simulacao && config.cursor_mensalidade_id) queryCandidatas.where('m.id', '>', config.cursor_mensalidade_id);
     const candidatas = await queryCandidatas;
     for (const mensalidade of candidatas) {
-        const atual = await snapshot(e, mensalidade.id, simulacao);
+        const atual = await deps.snapshot(e, mensalidade.id, simulacao);
         if (!atual) continue;
         await agendarLembretesMensalidade(atual, {
             async inserirIgnorandoDuplicadas(novas) {
@@ -152,12 +170,12 @@ async function executarEscopo(config: ConfiguracaoRotina, agora: Date, simulacao
         .orderBy('executar_em').orderBy('id').limit(restante)
         .select('id', 'cliente_id', 'mensalidade_id', 'lembrete_tipo', 'tentativas') as Tarefa[];
     if (!pendentes.length) return { status: 'SEM_PENDENCIAS', enviadas: 0, incertas: 0 };
-    const sessao = await abrirBaileysRotina(e);
+    const sessao = await deps.abrir(e);
     let enviadas = 0;
     let incertas = 0;
     try {
         for (const t of pendentes) {
-            if (!janelaWhatsappAberta(new Date())) break;
+            if (!janelaWhatsappAberta(deps.agora())) break;
             const cliente = await clienteElegivel(e, numero, clienteTeste).where('c.id', t.cliente_id)
                 .first('c.nome', 'c.telefone', 'o.nome as empresa');
             if (!cliente) { await cancelar(e, t, 'CONSENTIMENTO_OU_DESTINO_INVALIDO', fila); continue; }
@@ -165,7 +183,7 @@ async function executarEscopo(config: ConfiguracaoRotina, agora: Date, simulacao
             if (!destinatario || (numero && destinatario !== numero)) {
                 await cancelar(e, t, 'TELEFONE_INVALIDO', fila); continue;
             }
-            const atual = await snapshot(e, t.mensalidade_id, simulacao);
+            const atual = await deps.snapshot(e, t.mensalidade_id, simulacao);
             if (!atual || atual.clienteId !== t.cliente_id || ['QUITADO', 'CANCELADO'].includes(atual.situacao)) {
                 await tarefas(e, fila).where({ mensalidade_id: t.mensalidade_id, status: 'PENDENTE' })
                     .update({ status: 'CANCELADA', cancelado_em: db.fn.now(), motivo_cancelamento: 'MENSALIDADE_INELEGIVEL' });
@@ -199,7 +217,7 @@ async function executarEscopo(config: ConfiguracaoRotina, agora: Date, simulacao
             try {
                 const clienteFinal = await clienteElegivel(e, destinatario, clienteTeste)
                     .where('c.id', t.cliente_id).first('c.id');
-                const saldoFinal = await snapshot(e, t.mensalidade_id, simulacao);
+                const saldoFinal = await deps.snapshot(e, t.mensalidade_id, simulacao);
                 if (!clienteFinal || !saldoFinal || saldoFinal.clienteId !== t.cliente_id ||
                     !['ABERTO', 'PARCIAL'].includes(saldoFinal.situacao) ||
                     saldoFinal.saldoAtual !== atual.saldoAtual || saldoFinal.checkoutUrl !== atual.checkoutUrl) {
@@ -259,7 +277,7 @@ export async function executarRotinaBaileys() {
         if (Date.now() - agora.getTime() > 75_000) break;
         const e: EscopoBaileys = { organizacao_id: config.organizacao_id, area_negocio_id: config.area_negocio_id };
         try {
-            const resultado = await executarEscopo(config, new Date(), simulacao);
+            const resultado = await executarEscopoBaileys(config, new Date(), simulacao, dependenciasReais);
             enviadas += resultado.enviadas;
             incertas += resultado.incertas;
             if (resultado.status === 'CONFIGURACAO_INCOMPLETA') falhas++;

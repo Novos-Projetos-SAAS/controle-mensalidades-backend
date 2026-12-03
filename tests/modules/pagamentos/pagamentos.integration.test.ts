@@ -9,13 +9,14 @@ import { PagamentosService } from '../../../src/modules/pagamentos/pagamentos.se
 import { cifrarSegredo, criarChaveiroPagamento, decifrarSegredo } from '../../../src/modules/pagamentos/credenciais.js';
 import { rotacionarCredenciaisInfinitePay } from '../../../src/modules/pagamentos/credenciais.rotacao.js';
 import { MonitorInfinitePay } from '../../../src/modules/pagamentos/pagamentos.monitor.js';
+import { executarEscopoBaileys, obterSnapshotBaileys } from '../../../src/modules/whatsapp/whatsapp.baileys.rotina.js';
 import { registrarRecebimentoTransacional } from '../../../src/modules/financeiro/financeiro.service.js';
 
 const key = Buffer.alloc(32, 7).toString('base64');
 const clock = new Date('2026-11-25T12:00:00Z');
 after(async () => connection.destroy());
 
-async function fixture(t: TestContext, vencimento = '2026-11-27', relogioBanco = false) {
+async function fixture(t: TestContext, vencimento = '2026-11-27', relogioBanco = false, diasAdicionaisCheckout: 0 | 3 = 0) {
     assert.equal(process.env.AMBIENTE_BANCO, 'teste');
     const org = randomUUID(),
         area = randomUUID(),
@@ -95,6 +96,7 @@ async function fixture(t: TestContext, vencimento = '2026-11-27', relogioBanco =
     const service = new PagamentosService({
         db: connection,
         key: () => key,
+        diasAdicionaisCheckout,
         ...(relogioBanco ? {} : { now: () => clock }),
         origens: () => new Set(['https://plataforma.example']),
         ambiente: () => 'test',
@@ -126,6 +128,10 @@ async function fixture(t: TestContext, vencimento = '2026-11-27', relogioBanco =
         'https://plataforma.example',
     );
     t.after(async () => {
+        await connection('mensagens').where('organizacao_id', org).del();
+        await connection('tarefas_mensagem').where('organizacao_id', org).del();
+        await connection('whatsapp_baileys_sessoes').where('organizacao_id', org).del();
+        await connection('clientes_areas').where('cliente_id', cliente).del();
         await connection('eventos_webhook').where('organizacao_id', org).del();
         await connection('transacoes_pagamento').where('organizacao_id', org).del();
         await connection('pagamentos').where('organizacao_id', org).del();
@@ -959,4 +965,99 @@ test('sinal pendente bloqueia novo checkout e lembrete até a verificação ofic
     await f.service.conciliar(f.context, charge.id, event.payload);
     assert.equal((await f.service.consultarPublica(token)).status, 'PAGO_VERIFICADO');
     assert.equal((await connection('pagamentos').where('organizacao_id', f.org)).length, 1);
+});
+
+
+async function prepararRotina(f: Awaited<ReturnType<typeof fixture>>) {
+    await connection('clientes').where('id', f.cliente).update({
+        telefone: '+5511999999999', aceite_whatsapp: true, aceite_whatsapp_em: clock,
+        origem_aceite_whatsapp: 'TESTE_FIXTURE',
+    });
+    const e = { organizacao_id: f.org, area_negocio_id: f.area };
+    await connection('clientes_areas').insert({ cliente_id: f.cliente, area_negocio_id: f.area, ativo: true });
+    await connection('whatsapp_baileys_sessoes').insert({ ...e, automatico_ativo: true });
+    return { ...e, limite_diario: 20, lembrete_d1: true, lembrete_d0: true, lembrete_d3: true, cursor_mensalidade_id: null };
+}
+
+test('rotina Baileys agenda D-1, D0 e D+3, com banco real e transporte sem rede', async (t) => {
+    const f = await fixture(t, '2026-11-27', false, 3);
+    const config = await prepararRotina(f);
+    const charge = await f.service.gerarCobranca(f.context, f.mensalidade);
+    assert.equal(new Date(charge.expira_em!).toISOString(), '2026-12-01T02:59:59.000Z');
+    let chamadas = 0;
+    let encerradas = 0;
+    let agora = clock;
+    const deps = {
+        snapshot: (e: { organizacao_id: string; area_negocio_id: string }, id: string, sim: boolean) => obterSnapshotBaileys(e, id, sim, f.service, () => 'https://plataforma.example'),
+        abrir: async () => ({
+            enviar: async (destinatario: string, texto: string) => {
+                assert.equal(destinatario, '+5511999999999');
+                assert.ok(texto.includes('/pagamento/'));
+                chamadas++;
+                return randomUUID();
+            },
+            encerrar: async () => { encerradas++; },
+        }),
+        agora: () => agora,
+        origemConfigurada: () => true,
+    };
+    for (const dia of ['2026-11-26', '2026-11-27', '2026-11-30']) {
+        agora = new Date(dia + 'T12:00:00Z');
+        assert.equal((await executarEscopoBaileys(config, agora, false, deps)).enviadas, 1);
+        assert.equal((await executarEscopoBaileys(config, agora, false, deps)).enviadas, 0);
+    }
+    assert.equal(chamadas, 3);
+    assert.equal(encerradas, 3);
+    const tasks = await connection('tarefas_mensagem').where({ organizacao_id: f.org, provedor_execucao: 'BAILEYS' });
+    assert.deepEqual(tasks.map((x) => x.lembrete_tipo).sort(), ['D+3', 'D-1', 'D0']);
+    assert.ok(tasks.every((x) => x.status === 'ENVIADA' && x.tentativas === 1));
+    assert.equal(f.creates, 1);
+});
+
+test('rotina Baileys revalida conciliação e consentimento antes do envio e nunca repete resultado incerto', async (t) => {
+    const f = await fixture(t, '2026-11-25');
+    const config = await prepararRotina(f);
+    const charge = await f.service.gerarCobranca(f.context, f.mensalidade);
+    let chamadas = 0;
+    let snapshots = 0;
+    const deps = {
+        snapshot: async (e: { organizacao_id: string; area_negocio_id: string }, id: string, sim: boolean) => {
+            snapshots++;
+            if (snapshots === 3) await f.service.receberSinal(await identifiers(charge), 'WEBHOOK');
+            return obterSnapshotBaileys(e, id, sim, f.service, () => 'https://plataforma.example');
+        },
+        abrir: async () => ({
+            enviar: async () => { chamadas++; throw new Error('envio indevido'); },
+            encerrar: async () => {},
+        }),
+        agora: () => clock,
+        origemConfigurada: () => true,
+    };
+    const result = await executarEscopoBaileys(config, clock, false, deps);
+    assert.equal(result.enviadas, 0);
+    assert.equal(chamadas, 0);
+    const task = await connection('tarefas_mensagem').where({ organizacao_id: f.org, lembrete_tipo: 'D0' }).first();
+    assert.equal(task.status, 'CANCELADA');
+    assert.equal(task.codigo_resultado, 'ESTADO_ALTERADO_ANTES_DO_ENVIO');
+    await f.service.processarEventos();
+    assert.equal((await executarEscopoBaileys(config, clock, false, deps)).enviadas, 0);
+    assert.equal(chamadas, 0);
+
+    const other = await fixture(t, '2026-11-25');
+    const otherConfig = await prepararRotina(other);
+    await other.service.gerarCobranca(other.context, other.mensalidade);
+    const otherDeps = {
+        ...deps,
+        snapshot: (e: { organizacao_id: string; area_negocio_id: string }, id: string, sim: boolean) => obterSnapshotBaileys(e, id, sim, other.service, () => 'https://plataforma.example'),
+        abrir: async () => ({
+            enviar: async () => { chamadas++; throw new Error('timeout simulado'); },
+            encerrar: async () => {},
+        }),
+    };
+    assert.equal((await executarEscopoBaileys(otherConfig, clock, false, otherDeps)).incertas, 1);
+    const session = await connection('whatsapp_baileys_sessoes').where({ organizacao_id: other.org, area_negocio_id: other.area }).first();
+    assert.equal(session.automatico_ativo, false);
+    assert.equal(session.pausa_motivo, 'RESULTADO_ENVIO_INCERTO');
+    assert.equal((await executarEscopoBaileys(otherConfig, clock, false, otherDeps)).enviadas, 0);
+    assert.equal(chamadas, 1);
 });
