@@ -1,0 +1,35 @@
+name: Homologacao backup e restauracao - dados sinteticos
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: backup_ci
+          POSTGRES_DB: backup_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      BACKUP_DATABASE_URL: postgresql://postgres:backup_ci@127.0.0.1:5432/backup_ci
+      RESTORE_DATABASE_URL: postgresql://postgres:backup_ci@127.0.0.1:5432/orbe_restore_ci
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -qq && sudo apt-get install -y age postgresql-client
+      - run: psql "$BACKUP_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'CREATE DATABASE orbe_restore_ci'
+      - run: bash scripts/backup/test-backup.sh
