@@ -109,7 +109,7 @@ export async function iniciarBaileys(e: EscopoBaileys, modo: 'DEMO' | 'ROTINA' =
     const lease = randomUUID();
     const reservado = await consulta(e).where(function () {
         this.whereNull('lease_id').orWhere('lease_ate', '<', db.fn.now());
-    }).update({ lease_id: lease, lease_ate: new Date(Date.now() + tempoSessao + 60_000) });
+    }).update({ lease_id: lease, lease_ate: db.raw("clock_timestamp() + (? * interval '1 millisecond')", [tempoSessao + 60_000]) });
     if (!reservado) throw erro('Sessão ocupada. Aguarde alguns minutos.', 409, 'BAILEYS_SESSAO_OCUPADA');
     const s: Sessao = { modo, lease, escopo: e, socket: null, status: 'CONECTANDO', qr: null, qrVersao: 0, timer: null,
         gravacao: Promise.resolve(), encerrando: false, enviando: false, testado: false };

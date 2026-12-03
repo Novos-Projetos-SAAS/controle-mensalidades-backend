@@ -29,6 +29,7 @@ const envSchema = z
 
         ENCRYPTION_KEY: z.string().optional(),
         INFINITEPAY_ENCRYPTION_KEY: z.string().optional(),
+        INFINITEPAY_CHECKOUT_GRACE_DAYS: z.enum(['0', '3']).default('0'),
         INFINITEPAY_ENCRYPTION_PREVIOUS_KEYS: z.string().optional(),
         INFINITEPAY_ENCRYPTION_VERSIONED_WRITES: z.enum(['true', 'false']).default('false'),
 

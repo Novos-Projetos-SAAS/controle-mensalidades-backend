@@ -40,6 +40,7 @@ type Dependencias = {
     origens: () => ReadonlySet<string>;
     ambiente: () => string;
     now?: () => Date;
+    diasAdicionaisCheckout?: 0 | 3;
 };
 
 export class PagamentosService {
@@ -163,7 +164,7 @@ export class PagamentosService {
             const id = randomUUID(),
                 token = randomBytes(32).toString('base64url'),
                 nsu = `mensalidades-${id}`;
-            const expires = expiraCobranca(data(conta.vencimento_em), this.now());
+            const expires = expiraCobranca(data(conta.vencimento_em), this.now(), this.deps.diasAdicionaisCheckout ?? 0);
             const payload = {
                 handle: config.handle,
                 order_nsu: nsu,

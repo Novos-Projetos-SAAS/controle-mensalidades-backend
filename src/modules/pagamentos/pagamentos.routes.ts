@@ -24,6 +24,7 @@ const chaveiroInfinitePay = criarChaveiroPagamento(
 export const pagamentosService = new PagamentosService({
     db: connection,
     key: () => chaveiroInfinitePay,
+    diasAdicionaisCheckout: env.INFINITEPAY_CHECKOUT_GRACE_DAYS === '3' ? 3 : 0,
     origens: () => resolverOrigensCors(env.CORS_ALLOWED_ORIGINS, env.NODE_ENV),
     ambiente: () => env.NODE_ENV,
 });

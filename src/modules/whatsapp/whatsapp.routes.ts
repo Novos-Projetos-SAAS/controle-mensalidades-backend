@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { env } from '../../configuration/env.js';
 import db from '../../database/connection.js';
 import AppError from '../../shared/errors/AppError.js';
-import { iniciarRotinaHttp } from '../../shared/rotinas-http.js';
+import { iniciarRotinaHttp, consultarRotinaHttp } from '../../shared/rotinas-http.js';
 import verifyOrganization from '../../middlewares/verifyOrganization.middleware.js';
 import verifyProfile from '../../middlewares/verifyProfile.middleware.js';
 import verifyUser from '../../middlewares/verifyUser.middleware.js';
@@ -81,6 +81,18 @@ whatsappRoutes.post('/baileys/rotina', async (req, res) => {
     }
     const data = await iniciarRotinaHttp('WHATSAPP_BAILEYS', executarRotinaBaileys);
     return res.status(data.status === 'EM_EXECUCAO' ? 409 : 202).json({ status: 'success', data });
+});
+
+whatsappRoutes.get('/baileys/rotina/:id', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const token = process.env.WHATSAPP_BAILEYS_ROTINA_TOKEN;
+    if (process.env.WHATSAPP_BAILEYS_AUTOMATIC_ENABLED !== 'true')
+        throw new AppError('Rotina desabilitada.', 404, 'BAILEYS_ROTINA_DESABILITADA');
+    if (!token || token === process.env.FINANCEIRO_ROTINA_TOKEN || !autorizarRotina(req.get('authorization'), token))
+        throw new AppError('Não autorizado.', 401, 'ROTINA_NAO_AUTORIZADA');
+    const data = await consultarRotinaHttp('WHATSAPP_BAILEYS', req.params.id);
+    if (!data) throw new AppError('Execução não encontrada.', 404, 'ROTINA_NAO_ENCONTRADA');
+    return res.json({ status: 'success', data });
 });
 
 whatsappRoutes.use(verifyUser, verifyOrganization, verifyProfile('ADMINISTRADOR'));

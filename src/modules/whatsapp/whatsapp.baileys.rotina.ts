@@ -52,8 +52,17 @@ async function snapshot(e: EscopoBaileys, mensalidadeId: string, simulacao: bool
     const pago = converterValorCentavos(String(soma?.total ?? '0'));
     const saldo = total - pago;
     const charge = await db('cobrancas_pagamento').where({ organizacao_id: e.organizacao_id, conta_receber_id: conta.conta_receber_id })
-        .orderBy('criado_em', 'desc').first('id', 'provedor', 'status');
-    const revisao = !!(await db('cobrancas_pagamento').where({ organizacao_id: e.organizacao_id, conta_receber_id: conta.conta_receber_id })
+        .whereNull('deletado_em').orderBy('criado_em', 'desc').first('id', 'provedor', 'status', 'payload_checkout');
+    const eventoPendente = await db('eventos_webhook as ev')
+        .join('cobrancas_pagamento as cp', function () {
+            this.on('cp.organizacao_id', '=', 'ev.organizacao_id').andOn('cp.provedor', '=', 'ev.provedor')
+                .andOn('cp.identificador_externo', '=', db.raw("ev.payload->>'order_nsu'"));
+        })
+        .where({ 'ev.organizacao_id': e.organizacao_id, 'cp.conta_receber_id': conta.conta_receber_id,
+            'ev.provedor': 'INFINITEPAY', 'ev.tipo_evento': 'paid' })
+        .whereNull('ev.deletado_em').whereIn('ev.status', ['PENDENTE', 'PROCESSANDO', 'FALHOU', 'REVISAO'])
+        .first('ev.id');
+    const revisao = Boolean(eventoPendente) || !!(await db('cobrancas_pagamento').where({ organizacao_id: e.organizacao_id, conta_receber_id: conta.conta_receber_id })
         .whereIn('status', ['PAGO_EM_REVISAO', 'CRIACAO_INCERTA']).first('id'));
     let situacao: SnapshotMensalidadeWhatsapp['situacao'] = conta.cancelado_em || conta.status_conta === 'CANCELADO' ? 'CANCELADO'
         : revisao ? 'RECONCILIACAO_PENDENTE'
@@ -76,7 +85,11 @@ async function snapshot(e: EscopoBaileys, mensalidadeId: string, simulacao: bool
             view.url_plataforma && /^\/pagamento\/[A-Za-z0-9_-]{43}$/.test(view.url_plataforma) &&
             converterValorCentavos(String(view.valor)) === saldo) {
             const origem = resolverOrigemPlataforma(process.env.WHATSAPP_BAILEYS_CHECKOUT_ORIGIN, resolverOrigensCors(env.CORS_ALLOWED_ORIGINS, env.NODE_ENV), env.NODE_ENV);
-            if (origem.startsWith('https://')) {
+            const callbacks = charge.payload_checkout;
+            const origemCorreta = charge.provedor !== 'INFINITEPAY' ||
+                (callbacks?.redirect_url === origem + '/pagamento/retorno' &&
+                    callbacks?.webhook?.url === origem + '/api/v1/pagamentos/webhook/infinitepay');
+            if (origem.startsWith('https://') && origemCorreta) {
                 checkoutUrl = new URL(view.url_plataforma, origem).href;
                 checkoutValor = formatarCentavos(saldo);
             }
@@ -246,6 +259,7 @@ export async function executarRotinaBaileys() {
     let enviadas = 0;
     let incertas = 0;
     let processados = 0;
+    let falhas = 0;
     for (const config of escopos) {
         if (!escopoDemonstracao(config) && (process.env.WHATSAPP_BAILEYS_MULTI_TENANT_ENABLED !== 'true' ||
             process.env.WHATSAPP_BAILEYS_REAL_SEND_ENABLED !== 'true')) continue;
@@ -255,7 +269,9 @@ export async function executarRotinaBaileys() {
             const resultado = await executarEscopo(config, new Date(), simulacao);
             enviadas += resultado.enviadas;
             incertas += resultado.incertas;
+            if (resultado.status === 'CONFIGURACAO_INCOMPLETA') falhas++;
         } catch (error) {
+            falhas++;
             if (!(error instanceof AppError && error.code === 'BAILEYS_SESSAO_OCUPADA')) {
                 await db('whatsapp_baileys_sessoes').where(e)
                     .update({ pausada_em: db.fn.now(), pausa_motivo: 'FALHA_ROTINA', automatico_ativo: false });
@@ -265,5 +281,5 @@ export async function executarRotinaBaileys() {
             processados++;
         }
     }
-    return { status: 'CONCLUIDA', enviadas, incertas, processados };
+    return { status: falhas || incertas ? 'CONCLUIDA_COM_FALHAS' : 'CONCLUIDA', enviadas, incertas, processados, falhas };
 }

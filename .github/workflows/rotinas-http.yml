@@ -20,24 +20,27 @@ permissions:
   contents: read
 
 concurrency:
-  group: rotinas-http-${{ github.event.schedule || inputs.rotina }}
+  group: rotinas-http-${{ github.event_name == 'workflow_dispatch' && inputs.rotina || (github.event.schedule == '0 7 * * *' && 'financeiro' || 'whatsapp') }}
   cancel-in-progress: false
 
 jobs:
   chamar-api:
+    if: vars.ORBE_ROTINAS_ENABLED == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     env:
       BASE_URL: ${{ vars.ORBE_BACKEND_URL }}
       FINANCEIRO_TOKEN: ${{ secrets.FINANCEIRO_ROTINA_TOKEN }}
       WHATSAPP_TOKEN: ${{ secrets.WHATSAPP_BAILEYS_ROTINA_TOKEN }}
+      HC_FINANCEIRO: ${{ secrets.HEALTHCHECKS_FINANCEIRO_URL }}
+      HC_WHATSAPP: ${{ secrets.HEALTHCHECKS_WHATSAPP_URL }}
       ROTINA: ${{ github.event_name == 'workflow_dispatch' && inputs.rotina || (github.event.schedule == '0 7 * * *' && 'financeiro' || 'whatsapp') }}
     steps:
-      - name: Acordar backend e reservar rotina
+      - name: Reservar e confirmar rotina
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! "$BASE_URL" =~ ^https://[^/]+/?$ ]]; then
+          if [[ ! "$BASE_URL" =~ ^https://[A-Za-z0-9.-]+/?$ ]]; then
             echo 'Configure ORBE_BACKEND_URL como origem HTTPS do backend.' >&2
             exit 1
           fi
@@ -45,10 +48,12 @@ jobs:
             financeiro)
               endpoint='/api/v1/rotinas/financeiro/gerar-mensalidades'
               token="$FINANCEIRO_TOKEN"
+              hc="$HC_FINANCEIRO"
               ;;
             whatsapp)
               endpoint='/api/v1/whatsapp/baileys/rotina'
               token="$WHATSAPP_TOKEN"
+              hc="$HC_WHATSAPP"
               ;;
             *) exit 1 ;;
           esac
@@ -56,10 +61,36 @@ jobs:
             echo 'Token da rotina ausente ou curto.' >&2
             exit 1
           fi
+          if [[ -n "$hc" && ! "$hc" =~ ^https://hc-ping\.com/[a-fA-F0-9-]{36}$ ]]; then
+            echo 'URL Healthchecks inválida.' >&2; exit 1
+          fi
+          ping() { [[ -z "$hc" ]] || curl --silent --fail --max-time 10 --output /dev/null "$hc$1"; }
+          tmp=$(mktemp)
+          finalizar() {
+            code=$?
+            rm -f "$tmp"
+            if [[ "$code" == 0 ]]; then ping '' || exit 1; else ping '/fail' || true; fi
+          }
+          trap finalizar EXIT
+          ping '/start' || true
           status=$(curl --silent --show-error --max-time 180 --connect-timeout 120 \
-            --output /dev/null --write-out '%{http_code}' --request POST \
+            --output "$tmp" --write-out '%{http_code}' --request POST \
             --header "Authorization: Bearer $token" \
             --header 'Content-Type: application/json' --data '{}' \
             "${BASE_URL%/}${endpoint}")
           echo "Rotina $ROTINA: HTTP $status"
-          [[ "$status" == 202 || "$status" == 409 ]]
+          [[ "$status" == 202 ]]
+          id=$(jq -er '.data.execucao_id | select(type == "string" and test("^[a-f0-9-]{36}$"))' "$tmp")
+          for ((i=0;i<20;i++)); do
+            sleep 8
+            curl --silent --show-error --fail --max-time 8 --output "$tmp" \
+              --header "Authorization: Bearer $token" "${BASE_URL%/}${endpoint}/$id" || continue
+            final=$(jq -er '.data.status' "$tmp")
+            case "$final" in
+              CONCLUIDA|JA_EXECUTADA) echo "Rotina confirmada: $final"; exit 0 ;;
+              EM_EXECUCAO) ;;
+              *) echo "Rotina não concluída com sucesso: $final" >&2; exit 1 ;;
+            esac
+          done
+          echo 'Não foi possível confirmar o estado final da rotina.' >&2
+          exit 1
