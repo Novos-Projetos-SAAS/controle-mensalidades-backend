@@ -539,7 +539,7 @@ export async function homologarCheckoutBaileys(e: EscopoBaileys, mensalidadeId: 
     } catch (error) {
         if (mensagemId) {
             await consulta(e).update({ automatico_ativo: false, pausada_em: db.fn.now(), pausa_motivo: 'RESULTADO_TESTE_INCERTO' });
-            throw new Error('HOMOLOGACAO_RESULTADO_INCERTO');
+            throw new Error('HOMOLOGACAO_RESULTADO_INCERTO', { cause: error });
         }
         throw error;
     } finally {
