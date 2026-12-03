@@ -93,7 +93,7 @@ async function fixture(t: TestContext, vencimento = '2026-11-27', relogioBanco =
     const service = new PagamentosService({
         db: connection,
         key: () => key,
-        now: relogioBanco ? undefined : () => clock,
+        ...(relogioBanco ? {} : { now: () => clock }),
         origens: () => new Set(['https://plataforma.example']),
         ambiente: () => 'test',
         provider: {
