@@ -6,7 +6,8 @@ import connection from '../../../src/database/connection.js';
 import app from '../../../src/app.js';
 import request from 'supertest';
 import { PagamentosService } from '../../../src/modules/pagamentos/pagamentos.service.js';
-import { cifrarSegredo } from '../../../src/modules/pagamentos/credenciais.js';
+import { cifrarSegredo, criarChaveiroPagamento, decifrarSegredo } from '../../../src/modules/pagamentos/credenciais.js';
+import { rotacionarCredenciaisInfinitePay } from '../../../src/modules/pagamentos/credenciais.rotacao.js';
 import { registrarRecebimentoTransacional } from '../../../src/modules/financeiro/financeiro.service.js';
 
 const key = Buffer.alloc(32, 7).toString('base64');
@@ -855,4 +856,39 @@ test('fila real utiliza o relógio PostgreSQL para disponibilidade, retry e leas
     assert.equal(done.status, 'CONCLUIDO');
     assert.equal(done.tentativas, 2);
     assert.equal((await connection('pagamentos').where('organizacao_id', f.org)).length, 1);
+});
+
+
+test('rotação preserva snapshots e tokens, bloqueia dados ilegíveis e é idempotente', async (t) => {
+    const f = await fixture(t);
+    const charge = await f.service.gerarCobranca(f.context, f.mensalidade);
+    const token = tokenOf(charge);
+    const rows = () => connection('cobrancas_pagamento').where('id', charge.id);
+    const before = await rows().first();
+    const nova = Buffer.alloc(32, 19).toString('base64');
+    const ring = criarChaveiroPagamento(nova, key, true);
+
+    const preview = await rotacionarCredenciaisInfinitePay(connection, f.org, ring, false);
+    assert.equal(preview.pendentes, 3);
+    assert.equal(preview.alterados, 0);
+    assert.equal((await rows().first()).token_criptografado, before.token_criptografado);
+
+    await rows().update({ token_criptografado: 'ilegivel' });
+    const blocked = await rotacionarCredenciaisInfinitePay(connection, f.org, ring, true);
+    assert.equal(blocked.ilegiveis, 1);
+    assert.equal(blocked.alterados, 0);
+    assert.equal((await rows().first()).credencial_snapshot, before.credencial_snapshot);
+    await rows().update({ token_criptografado: before.token_criptografado });
+
+    const applied = await rotacionarCredenciaisInfinitePay(connection, f.org, ring, true);
+    assert.equal(applied.alterados, 3);
+    const after = await rows().first();
+    assert.equal(after.token_hash, before.token_hash);
+    assert.equal(after.checkout_url, before.checkout_url);
+    assert.equal(after.status, before.status);
+    assert.equal(decifrarSegredo(after.token_criptografado, nova, `cobranca:${f.org}:${charge.id}`), token);
+    assert.equal(decifrarSegredo(after.credencial_snapshot, nova, `infinitepay:${f.org}:lojista`), 'inchk_test_only');
+    const repeated = await rotacionarCredenciaisInfinitePay(connection, f.org, ring, true);
+    assert.equal(repeated.alterados, 0);
+    assert.equal(repeated.atuais, 3);
 });

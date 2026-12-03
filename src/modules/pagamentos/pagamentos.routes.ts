@@ -8,15 +8,17 @@ import { validarIdFinanceiro } from '../financeiro/financeiro.validator.js';
 import { PagamentosService } from './pagamentos.service.js';
 import { criarChaveiroPagamento } from './credenciais.js';
 
+import { chaveConsultaPublica } from './pagamentos.limites.js';
+import { createHash } from 'node:crypto';
+import { z } from 'zod';
+import { AbacatePayService } from './abacatepay/abacatepay.service.js';
+
+
 const chaveiroInfinitePay = criarChaveiroPagamento(
     env.INFINITEPAY_ENCRYPTION_KEY || env.ENCRYPTION_KEY || undefined,
     env.INFINITEPAY_ENCRYPTION_PREVIOUS_KEYS,
     env.INFINITEPAY_ENCRYPTION_VERSIONED_WRITES === 'true',
 );
-import { chaveConsultaPublica } from './pagamentos.limites.js';
-import { createHash } from 'node:crypto';
-import { z } from 'zod';
-import { AbacatePayService } from './abacatepay/abacatepay.service.js';
 
 export const pagamentosService = new PagamentosService({
     db: connection,
