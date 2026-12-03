@@ -4,7 +4,7 @@ import AppError from '../../shared/errors/AppError.js';
 import { exigirPosseEvento } from './evento-lease.js';
 import { registrarRecebimentoTransacional } from '../financeiro/financeiro.service.js';
 import { converterValorCentavos } from '../financeiro/financeiro.validator.js';
-import { decifrarSegredo } from './credenciais.js';
+import { decifrarSegredo, type ChavePagamento } from './credenciais.js';
 import { validatePaymentCheck } from './infinitepay.provider.js';
 import { PagamentosRepository, type EventoPagamento } from './pagamentos.repository.js';
 import { validarSinalPagamento } from './pagamentos.validator.js';
@@ -26,7 +26,7 @@ export class PagamentosEventos {
     constructor(
         private readonly repo: PagamentosRepository,
         private readonly provider: PagamentoProvider,
-        private readonly key: () => string | undefined,
+        private readonly key: () => ChavePagamento,
         private readonly now?: () => Date,
     ) {}
 

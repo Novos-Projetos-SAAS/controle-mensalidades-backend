@@ -50,5 +50,5 @@ jobs:
       - run: npm run migrate:latest -- --env test
       - run: npm run typecheck
       - name: Testar conciliacao e filas InfinitePay com provedor simulado
-        run: node --env-file=.env.test --import tsx --test tests/modules/pagamentos/pagamentos.integration.test.ts
+        run: node --env-file=.env.test --import tsx --test tests/modules/pagamentos/credenciais.test.ts tests/modules/pagamentos/pagamentos.integration.test.ts
       - run: npm run lint

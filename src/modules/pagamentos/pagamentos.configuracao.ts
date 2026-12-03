@@ -1,6 +1,6 @@
 import type { Knex } from 'knex';
 import AppError from '../../shared/errors/AppError.js';
-import { cifrarSegredo, validarChaveEncriptacao } from './credenciais.js';
+import { cifrarSegredo, decifrarSegredo, validarChaveEncriptacao, type ChavePagamento } from './credenciais.js';
 import { resolverOrigemPlataforma } from './pagamento.policy.js';
 import {
     PagamentosRepository,
@@ -23,7 +23,7 @@ export class PagamentosConfiguracao {
     private repo: PagamentosRepository;
     constructor(
         db: Knex,
-        private key: () => string | undefined,
+        private key: () => ChavePagamento,
         private origens: () => ReadonlySet<string>,
         private ambiente: () => string,
     ) {
@@ -90,6 +90,11 @@ export class PagamentosConfiguracao {
                         400,
                         'INFINITEPAY_CREDENCIAL_OBRIGATORIA',
                     );
+                decifrarSegredo(
+                    next.configuracao_criptografada,
+                    this.key(),
+                    `infinitepay:${contexto.organizacaoId}:${next.handle}`,
+                );
             }
             const [saved] = await this.repo
                 .configuracao(contexto.organizacaoId, trx)

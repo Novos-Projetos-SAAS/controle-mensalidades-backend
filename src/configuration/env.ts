@@ -28,6 +28,9 @@ const envSchema = z
         CORS_ALLOWED_ORIGINS: z.string().optional(),
 
         ENCRYPTION_KEY: z.string().optional(),
+        INFINITEPAY_ENCRYPTION_KEY: z.string().optional(),
+        INFINITEPAY_ENCRYPTION_PREVIOUS_KEYS: z.string().optional(),
+        INFINITEPAY_ENCRYPTION_VERSIONED_WRITES: z.enum(['true', 'false']).default('false'),
 
         CLINICAL_DB_STATEMENT_TIMEOUT_MS: z.coerce
             .number()

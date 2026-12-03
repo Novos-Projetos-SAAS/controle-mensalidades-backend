@@ -6,6 +6,13 @@ import connection from '../../database/connection.js';
 import AppError from '../../shared/errors/AppError.js';
 import { validarIdFinanceiro } from '../financeiro/financeiro.validator.js';
 import { PagamentosService } from './pagamentos.service.js';
+import { criarChaveiroPagamento } from './credenciais.js';
+
+const chaveiroInfinitePay = criarChaveiroPagamento(
+    env.INFINITEPAY_ENCRYPTION_KEY || env.ENCRYPTION_KEY || undefined,
+    env.INFINITEPAY_ENCRYPTION_PREVIOUS_KEYS,
+    env.INFINITEPAY_ENCRYPTION_VERSIONED_WRITES === 'true',
+);
 import { chaveConsultaPublica } from './pagamentos.limites.js';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
@@ -13,7 +20,7 @@ import { AbacatePayService } from './abacatepay/abacatepay.service.js';
 
 export const pagamentosService = new PagamentosService({
     db: connection,
-    key: () => env.ENCRYPTION_KEY,
+    key: () => chaveiroInfinitePay,
     origens: () => resolverOrigensCors(env.CORS_ALLOWED_ORIGINS, env.NODE_ENV),
     ambiente: () => env.NODE_ENV,
 });

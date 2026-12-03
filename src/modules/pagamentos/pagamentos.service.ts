@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
 import AppError from '../../shared/errors/AppError.js';
 import { converterValorCentavos, formatarCentavos } from '../financeiro/financeiro.validator.js';
-import { cifrarSegredo, decifrarSegredo } from './credenciais.js';
+import { cifrarSegredo, decifrarSegredo, type ChavePagamento } from './credenciais.js';
 import { InfinitepayProvider, providerUrl } from './infinitepay.provider.js';
 import {
     dataSaoPaulo,
@@ -36,7 +36,7 @@ const data = (value: Date | string) =>
 type Dependencias = {
     db: Knex;
     provider?: PagamentoProvider;
-    key: () => string | undefined;
+    key: () => ChavePagamento;
     origens: () => ReadonlySet<string>;
     ambiente: () => string;
     now?: () => Date;
