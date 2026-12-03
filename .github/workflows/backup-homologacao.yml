@@ -10,10 +10,10 @@ permissions:
 jobs:
   backup:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     services:
       postgres:
-        image: postgres:16
+        image: postgres:18
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: backup_ci
@@ -26,10 +26,22 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     env:
+      NODE_ENV: test
+      AMBIENTE_BANCO: teste
+      DB_SSL: "false"
+      DATABASE_URL_TEST: postgresql://postgres:backup_ci@127.0.0.1:5432/backup_ci
+      JWT_SECRET_TEST: ci-backup-ficticio
       BACKUP_DATABASE_URL: postgresql://postgres:backup_ci@127.0.0.1:5432/backup_ci
       RESTORE_DATABASE_URL: postgresql://postgres:backup_ci@127.0.0.1:5432/orbe_restore_ci
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update -qq && sudo apt-get install -y age postgresql-client
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: touch .env.test && npm run migrate:latest -- --env test
+      - run: sudo apt-get update -qq && sudo apt-get install -y age postgresql-client-18
+      - run: echo '/usr/lib/postgresql/18/bin' >> "$GITHUB_PATH"
       - run: psql "$BACKUP_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'CREATE DATABASE orbe_restore_ci'
       - run: bash scripts/backup/test-backup.sh

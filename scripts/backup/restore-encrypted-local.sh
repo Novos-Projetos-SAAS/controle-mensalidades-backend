@@ -19,6 +19,9 @@ archive=$1
   actual=$(sha256sum "$name" | awk '{print $1}')
   [[ "$expected" == "$actual" ]]
 )
+# A newer pg_restore can emit SQL unavailable on an older PostgreSQL target.
+version=$(psql "$RESTORE_DATABASE_URL" -XAt -v ON_ERROR_STOP=1 -c 'SHOW server_version_num')
+[[ "$version" =~ ^[0-9]+$ && "$version" -ge 180000 ]] || { echo 'Destino deve ser PostgreSQL 18 ou superior.' >&2; exit 1; }
 # Require no user-created relations, schemas, routines, types or extensions.
 empty=$(psql "$RESTORE_DATABASE_URL" -XAt -v ON_ERROR_STOP=1 -c "SELECT NOT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%') AND NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname NOT IN ('pg_catalog','information_schema','public') AND nspname NOT LIKE 'pg_toast%' AND nspname NOT LIKE 'pg_temp%') AND NOT EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public') AND NOT EXISTS (SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname='public') AND NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname <> 'plpgsql')")
 [[ "$empty" == t ]] || { echo 'Banco não está vazio; restauração bloqueada.' >&2; exit 1; }
