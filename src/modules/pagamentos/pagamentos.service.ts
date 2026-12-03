@@ -321,19 +321,23 @@ export class PagamentosService {
             .first();
         if (!charge) return null;
         const view = await this.visaoPublica(charge);
+        let urlPlataforma: string | null = null;
+        let tokenIndisponivel = false;
+        if (!['QUITADO', 'SALDO_ATUALIZADO', 'PAGO_VERIFICADO', 'CANCELADO'].includes(view.status)) {
+            try {
+                urlPlataforma = `/pagamento/${this.token(charge)}`;
+            } catch (error) {
+                if (!(error instanceof AppError) || error.code !== 'INFINITEPAY_CREDENCIAL_INVALIDA') throw error;
+                tokenIndisponivel = true;
+            }
+        }
         return {
             id: charge.id,
             ...view,
-            url_plataforma: [
-                'QUITADO',
-                'SALDO_ATUALIZADO',
-                'PAGO_VERIFICADO',
-                'CANCELADO',
-            ].includes(view.status)
-                ? null
-                : `/pagamento/${this.token(charge)}`,
-            ultimo_erro: charge.ultimo_erro,
-            requer_conferencia: charge.status === 'PAGO_EM_REVISAO',
+            checkout_url: tokenIndisponivel ? null : view.checkout_url,
+            url_plataforma: urlPlataforma,
+            ultimo_erro: tokenIndisponivel ? 'INFINITEPAY_TOKEN_INDISPONIVEL' : charge.ultimo_erro,
+            requer_conferencia: tokenIndisponivel || charge.status === 'PAGO_EM_REVISAO',
         };
     }
 

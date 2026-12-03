@@ -8,6 +8,7 @@ import request from 'supertest';
 import { PagamentosService } from '../../../src/modules/pagamentos/pagamentos.service.js';
 import { cifrarSegredo, criarChaveiroPagamento, decifrarSegredo } from '../../../src/modules/pagamentos/credenciais.js';
 import { rotacionarCredenciaisInfinitePay } from '../../../src/modules/pagamentos/credenciais.rotacao.js';
+import { MonitorInfinitePay } from '../../../src/modules/pagamentos/pagamentos.monitor.js';
 import { registrarRecebimentoTransacional } from '../../../src/modules/financeiro/financeiro.service.js';
 
 const key = Buffer.alloc(32, 7).toString('base64');
@@ -891,4 +892,51 @@ test('rotação preserva snapshots e tokens, bloqueia dados ilegíveis e é idem
     const repeated = await rotacionarCredenciaisInfinitePay(connection, f.org, ring, true);
     assert.equal(repeated.alterados, 0);
     assert.equal(repeated.atuais, 3);
+});
+
+
+test('monitor administrativo limita escopo, audita reprocessamento e não duplica baixa', async (t) => {
+    const f = await fixture(t);
+    const other = await fixture(t);
+    const charge = await f.service.gerarCobranca(f.context, f.mensalidade);
+    const event = await f.service.receberSinal(await identifiers(charge), 'WEBHOOK');
+    const monitor = new MonitorInfinitePay(connection);
+    const events = () => connection('eventos_webhook').where('id', event.id);
+    await events().update({ status: 'FALHOU', tentativas: 8, erro: 'INFINITEPAY_CREDENCIAL_INVALIDA', disponivel_em: connection.raw("clock_timestamp() - interval '1 minute'") });
+    const own = await monitor.listar(f.context, 'PENDENCIAS', 1);
+    assert.equal(own.items.length, 1);
+    assert.equal(own.items[0].id, event.id);
+    assert.equal(own.items[0].pode_reprocessar, true);
+    assert.equal('payload' in own.items[0], false);
+    assert.equal('lease_token' in own.items[0], false);
+    assert.equal((await monitor.listar(other.context, 'TODOS', 1)).items.length, 0);
+    const wrongArea = { ...f.context, areaNegocioId: other.area };
+    assert.equal((await monitor.listar(wrongArea, 'TODOS', 1)).items.length, 0);
+    await assert.rejects(monitor.reprocessar(other.context, event.id), /Evento não encontrado/);
+    await assert.rejects(monitor.reprocessar(wrongArea, event.id), /Evento não encontrado/);
+    await events().update({ lease_token: randomUUID(), lease_ate: connection.raw("clock_timestamp() + interval '1 minute'") });
+    await assert.rejects(monitor.reprocessar(f.context, event.id), /não está disponível/);
+    await events().update({ lease_token: null, lease_ate: null });
+    const attempts = await Promise.allSettled([monitor.reprocessar(f.context, event.id), monitor.reprocessar(f.context, event.id)]);
+    assert.equal(attempts.filter((a) => a.status === 'fulfilled').length, 1);
+    assert.equal((await connection('registros_auditoria').where({ recurso_id: event.id, acao: 'INFINITEPAY.REPROCESSAR_EVENTO' })).length, 1);
+    assert.equal((await connection('pagamentos').where('organizacao_id', f.org)).length, 0);
+    await events().update({ disponivel_em: clock });
+    await f.service.processarEventos();
+    assert.equal((await events().first()).status, 'CONCLUIDO');
+    await assert.rejects(monitor.reprocessar(f.context, event.id), /não está disponível/);
+    assert.equal((await connection('pagamentos').where('organizacao_id', f.org)).length, 1);
+    assert.equal((await request(app).get('/api/v1/financeiro/infinitepay/eventos')).status, 401);
+    assert.equal((await request(app).post(`/api/v1/financeiro/infinitepay/eventos/${event.id}/reprocessar`)).status, 401);
+});
+
+test('token antigo ilegível não impede consultar mensalidade nem expõe checkout administrativo', async (t) => {
+    const f = await fixture(t);
+    const charge = await f.service.gerarCobranca(f.context, f.mensalidade);
+    await connection('cobrancas_pagamento').where('id', charge.id).update({ token_criptografado: 'ilegivel' });
+    const result = await f.service.consultarCobranca(f.context, f.mensalidade);
+    assert.equal(result?.url_plataforma, null);
+    assert.equal(result?.checkout_url, null);
+    assert.equal(result?.ultimo_erro, 'INFINITEPAY_TOKEN_INDISPONIVEL');
+    assert.equal(result?.requer_conferencia, true);
 });

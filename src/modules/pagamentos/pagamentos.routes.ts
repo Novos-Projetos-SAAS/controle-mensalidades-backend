@@ -7,6 +7,7 @@ import AppError from '../../shared/errors/AppError.js';
 import { validarIdFinanceiro } from '../financeiro/financeiro.validator.js';
 import { PagamentosService } from './pagamentos.service.js';
 import { criarChaveiroPagamento } from './credenciais.js';
+import { MonitorInfinitePay } from './pagamentos.monitor.js';
 
 import { chaveConsultaPublica } from './pagamentos.limites.js';
 import { createHash } from 'node:crypto';
@@ -65,6 +66,19 @@ const success = (res: Response, data: unknown, code = 200) =>
 
 export const pagamentosAdminRoutes = Router();
 pagamentosAdminRoutes.use(headers);
+const monitorInfinitePay = new MonitorInfinitePay(connection);
+const filtroMonitor = z.object({
+    status: z.enum(['PENDENCIAS', 'TODOS', 'FALHOU', 'REVISAO', 'CONCLUIDO']).default('PENDENCIAS'),
+    pagina: z.coerce.number().int().min(1).max(200).default(1),
+}).strict();
+pagamentosAdminRoutes.get('/infinitepay/eventos', async (req, res) => {
+    const filtro = filtroMonitor.safeParse(req.query);
+    if (!filtro.success) throw new AppError('Filtro de eventos inválido.', 400, 'PAGAMENTO_FILTRO_INVALIDO');
+    return success(res, await monitorInfinitePay.listar(contexto(req), filtro.data.status, filtro.data.pagina));
+});
+pagamentosAdminRoutes.post('/infinitepay/eventos/:id/reprocessar', async (req, res) =>
+    success(res, await monitorInfinitePay.reprocessar(contexto(req), validarIdFinanceiro(req.params.id, 'evento')), 202),
+);
 pagamentosAdminRoutes.get('/abacatepay/configuracao', async (req, res) =>
     success(res, await abacatePayService.lerConfiguracao(contexto(req))),
 );
